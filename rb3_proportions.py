@@ -888,6 +888,12 @@ class DATA_PT_rb3_proportions(bpy.types.Panel):
         layout = self.layout
         arm = context.object
         pg = arm.rb3_proportions
+        if arm.get(BAKED_KEY):
+            box = layout.box()
+            box.label(text=f"Baked at {arm[BAKED_KEY]}", icon='CHECKMARK')
+            box.label(text="Body and face are the rest pose now - the sliders are off. "
+                           "Use the unbaked copy to change them.")
+            return
         loaded = _deform_of(arm) is not None
         row = layout.row(align=True)
         row.prop(pg, "gender", text="")
@@ -923,10 +929,188 @@ class DATA_PT_rb3_proportions(bpy.types.Panel):
             op = grid.operator(POSE_OT_rb3_proportion_preset.bl_idname, text=label)
             op.weight, op.muscle = w, m
         col.operator(POSE_OT_rb3_clear_proportions.bl_idname, icon='LOOP_BACK')
+        layout.separator()
+        layout.operator(POSE_OT_rb3_bake.bl_idname, icon='RENDER_STILL')
+
+
+# ---------------------------------------------------------------------------------------
+# Baking: proportions, face and cuffs into the rest pose and the meshes, for export
+# ---------------------------------------------------------------------------------------
+#
+# Like the RB2 bake (rb2_proportions.bake_proportions): the live layers - bones posed by
+# the body sliders, the 'RB3 Proportions' (girth), 'RB3 Face' and 'RB3 Cuff' shape keys,
+# the cuff's Mask modifier and the Armature modifier - become plain geometry: each mesh's
+# evaluated shape is its new base, the pose becomes the rest pose, and the armature is
+# marked baked so the body and face sliders stop. The triangles a closed cuff removes
+# (inside the boot) are deleted first, unless asked to keep them.
+
+RB3_SHAPE_KEYS = (SHAPE_KEY, "RB3 Face", "RB3 Cuff")
+
+
+def _delete_cuffed(obj):
+    """Deletes the vertices of the cuff's hidden group (what its Mask modifier drops) and
+    the modifier. Returns how many went."""
+    import bmesh
+    from .rb3_outfit_fit import HIDDEN_GROUP, MASK_NAME
+    vg = obj.vertex_groups.get(HIDDEN_GROUP)
+    n = 0
+    if vg is not None:
+        bm = bmesh.new()
+        bm.from_mesh(obj.data)
+        layer = bm.verts.layers.deform.verify()
+        gone = [v for v in bm.verts if v[layer].get(vg.index, 0.0) > 0.0]
+        n = len(gone)
+        if gone:
+            bmesh.ops.delete(bm, geom=gone, context='VERTS')
+            bm.to_mesh(obj.data)
+            obj.data.update()
+        bm.free()
+        obj.vertex_groups.remove(vg)
+    mod = obj.modifiers.get(MASK_NAME)
+    if mod is not None and mod.type == 'MASK':
+        obj.modifiers.remove(mod)
+    return n
+
+
+def bake_rb3(context, arm_obj, keep_copy=True, remove_hidden=False, remove_cuffed=True):
+    """Bakes the current body proportions, face and cuffs into the armature's rest pose
+    and its meshes. Returns (meshes baked, [skipped names], copy collection or None)."""
+    from .rb3_outfit_fit import MASK_NAME
+    meshes = rb2p._armature_meshes(arm_obj)
+    copy = None
+    if keep_copy:
+        copy = rb2p._duplicate_character(context, arm_obj, meshes,
+                                         f"{arm_obj.name} (unbaked)")
+    if remove_hidden:
+        for o in [o for o in meshes if o.get("rb3_hidden_by_flags")]:
+            meshes.remove(o)
+            bpy.data.objects.remove(o, do_unlink=True)
+
+    baked, skipped = 0, []
+    for o in meshes:
+        masks = []
+        if remove_cuffed:
+            n = _delete_cuffed(o)
+            if n:
+                _log(f"RB3 bake: '{o.name}': {n} vertex(es) inside a cuff deleted")
+        else:
+            # the mask changes the vertex count, which the capture can't map: keep the
+            # modifier, off while capturing
+            for m in o.modifiers:
+                if m.type == 'MASK' and m.name.startswith(MASK_NAME) and m.show_viewport:
+                    m.show_viewport = False
+                    masks.append(m)
+        try:
+            ok = rb2p._capture_mesh(context, o, drop_keys=RB3_SHAPE_KEYS)
+        finally:
+            for m in masks:
+                m.show_viewport = True
+        if ok:
+            baked += 1
+            for k in ("rb3_face_mapping",):
+                if k in o:
+                    del o[k]
+        else:
+            skipped.append(o.name)
+
+    bone_children = [(o, o.matrix_world.copy()) for o in bpy.data.objects
+                     if o.parent is arm_obj and o.parent_type == 'BONE']
+    prev_active = context.view_layer.objects.active
+    context.view_layer.objects.active = arm_obj
+    bpy.ops.object.mode_set(mode='POSE')
+    try:
+        bpy.ops.pose.armature_apply(selected=False)
+    finally:
+        bpy.ops.object.mode_set(mode='OBJECT')
+        context.view_layer.objects.active = prev_active
+    for o, mw in bone_children:
+        o.matrix_world = mw
+
+    pg = arm_obj.rb3_proportions
+    arm_obj[BAKED_KEY] = (f"height {pg.height:g}, weight {pg.weight:g}, "
+                          f"muscle {pg.muscle:g}")
+    _log(f"RB3 bake: '{arm_obj.name}' at {arm_obj[BAKED_KEY]} - {baked} mesh(es)"
+         + (f"; skipped {', '.join(skipped)}" if skipped else "")
+         + (f"; unbaked copy in collection '{copy.name}'" if copy else ""))
+    return baked, skipped, copy
+
+
+class POSE_OT_rb3_bake(bpy.types.Operator):
+    """Bake the current body (height, weight, muscle, girth), face sculpting and cuffs
+    into the armature's rest pose and the meshes, so the character exports as a plain
+    rigged model (FBX, glTF ...)"""
+    bl_idname = "pose.rb3_bake"
+    bl_label = "Bake Body, Face and Armature"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    keep_copy: BoolProperty(
+        name="Keep an Unbaked Copy", default=True,
+        description="Duplicate the armature and its meshes first, into a collection left "
+                    "out of the view layer, so the sliders can still be used on the copy")
+    remove_hidden: BoolProperty(
+        name="Remove Hidden Pieces", default=False,
+        description="Delete meshes hidden by the outfit's hide flags (covered by another "
+                    "item), so they aren't exported")
+    remove_cuffed: BoolProperty(
+        name="Remove Faces Inside Cuffs", default=True,
+        description="Delete the triangles a closed cuff hides (e.g. the pant legs inside "
+                    "boots) instead of keeping the Mask modifier")
+    bake_textures: BoolProperty(
+        name="Also Bake Textures", default=True,
+        description="Run 'Bake All Character Textures' too (colours, makeup, tattoos, art "
+                    "and the face / body normal blends), for a character ready to export "
+                    "in one step")
+
+    @classmethod
+    def poll(cls, context):
+        o = context.object
+        return o is not None and o.type == 'ARMATURE' and not o.get(BAKED_KEY)
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=400)
+
+    def draw(self, context):
+        col = self.layout.column()
+        pg = context.object.rb3_proportions
+        col.label(text=f"Baking height {pg.height:g}, weight {pg.weight:g}, "
+                       f"muscle {pg.muscle:g} and the face", icon='INFO')
+        col.prop(self, "keep_copy")
+        col.prop(self, "remove_hidden")
+        col.prop(self, "remove_cuffed")
+        col.prop(self, "bake_textures")
+        if not self.keep_copy:
+            col.label(text="Without a copy the bake can only be undone with Ctrl+Z",
+                      icon='ERROR')
+
+    def execute(self, context):
+        arm = context.object
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        # textures first, from the live state (the head normal follows the face)
+        tex_note = ""
+        if self.bake_textures:
+            try:
+                bpy.ops.material.rb3_bake_all('EXEC_DEFAULT')
+            except Exception as e:
+                tex_note = f"; texture bake failed: {e}"
+        try:
+            baked, skipped, copy = bake_rb3(context, arm, self.keep_copy,
+                                            self.remove_hidden, self.remove_cuffed)
+        except Exception as e:
+            self.report({'ERROR'}, f"Bake failed: {e}")
+            return {'CANCELLED'}
+        msg = f"Baked {baked} mesh(es) and the rest pose"
+        if skipped:
+            msg += f"; {len(skipped)} skipped (see the log)"
+        if copy is not None:
+            msg += f"; unbaked copy in '{copy.name}'"
+        self.report({'WARNING'} if skipped or tex_note else {'INFO'}, msg + tex_note)
+        return {'FINISHED'}
 
 
 _classes = (
     RB3ProportionSettings,
+    POSE_OT_rb3_bake,
     POSE_OT_rb3_load_deform,
     POSE_OT_rb3_load_girth,
     POSE_OT_rb3_proportion_preset,

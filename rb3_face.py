@@ -257,6 +257,9 @@ def _head_dict(fs):
 def apply_face(arm_obj, report=False):
     """Writes the 'RB3 Face' shape key on the armature's head mesh(es). Returns the count."""
     import numpy as np
+    from .rb2_proportions import BAKED_KEY
+    if arm_obj.get(BAKED_KEY):
+        return 0                    # baked: the face is in the mesh now
     fs = arm_obj.rb3_face
     path = bpy.path.abspath(fs.source) if fs.source else ""
     if not path:
@@ -420,6 +423,12 @@ class DATA_PT_rb3_face(bpy.types.Panel):
         layout = self.layout
         arm = context.object
         fs = arm.rb3_face
+        from .rb2_proportions import BAKED_KEY
+        if arm.get(BAKED_KEY):
+            box = layout.box()
+            box.label(text="Baked - the face is part of the head mesh now", icon='CHECKMARK')
+            box.label(text="Use the unbaked copy to change it.")
+            return
         layout.operator(POSE_OT_rb3_load_face.bl_idname,
                         text="Load Head-Shape Milo" if not fs.source else
                         "Reload Head-Shape Milo", icon='SHAPEKEY_DATA')

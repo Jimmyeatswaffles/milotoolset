@@ -86,6 +86,40 @@ RB2_TEX_REVISION = 10
 # TBRB uses. Running the chain down to 4x4 would ship levels retail never carries.
 RB2_TEX_MIP_FLOOR = 16
 
+# Outfit slots whose item names go through RB2's '_' resource rule. Traced in the retail
+# Xbox 360 executable (prefab file cache, 0x824970a8): for torso, legs and feet only, an
+# item name containing '_' is cut at the first '_' and the game also queues
+# char/<gender>/outfits/<slot>/<base>/<base>_resource.milo - the retail
+# "<base>_<variant>.milo + shared resource" layout. The OutfitLoader itself (0x823b6300)
+# only ever opens <slot dir>/<item>.milo, and DirLoader names the loaded root after that
+# file, so a custom single-file item must have no '_' anywhere and its root / mesh
+# parents must equal the file's base name. Verified in game: a full-body torso exported as
+# 'maxpayne_resource' fell back to the previous outfit; renamed to 'maxpayne' (file, root
+# and parent refs) it loaded from the torso slot with every other slot set to 'none'.
+# Hair/hats are not subject to the rule (a 'midnahat_resource' hat loads fine).
+RB2_SINGLE_FILE_SLOTS = ('torso', 'legs', 'feet')
+
+
+def rb2_outfit_item_name(filepath, slot):
+    """Item name for an RB2 outfit milo exported to `slot`.
+
+    torso/legs/feet: lowercase, drop a trailing '_resource' (the retail shared-mesh
+    suffix people copy from game folders), then remove every remaining '_'. Anything
+    else is returned unchanged. Falls back to 'customoutfit' if nothing usable is left.
+    """
+    import os
+    name = os.path.splitext(os.path.basename(filepath or ""))[0]
+    # A double extension like 'x.milo_ps3' survives one splitext as 'x.milo'.
+    if name.lower().endswith('.milo'):
+        name = name[:-5]
+    if slot not in RB2_SINGLE_FILE_SLOTS:
+        return name
+    name = name.strip().lower()
+    if name.endswith('_resource'):
+        name = name[:-len('_resource')]
+    name = "".join(c for c in name if c.isalnum())
+    return name or "customoutfit"
+
 
 def write_rb2_rnd_mat(w: MiloWriter, settings, force_rb2_defaults=True):
     """RndMat.Write at revision 47 (Rock Band 2).

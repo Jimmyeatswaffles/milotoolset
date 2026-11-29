@@ -1684,6 +1684,30 @@ class EXPORT_OT_milo_scene(bpy.types.Operator, ExportHelper):
         default="",
     )
 
+    rb2_outfit_slot: EnumProperty(
+        name="RB2 Outfit Slot",
+        description="Character-creator slot this RB2 character milo is meant for. The slot "
+                    "decides how the item name (= file name = root name = parent name of "
+                    "every mesh and top-level bone) is formed, because RB2's prefab file "
+                    "cache treats torso/legs/feet names containing '_' as a two-file "
+                    "<base>_<variant>.milo + <base>/<base>_resource.milo outfit",
+        items=(
+            ('torso', "Torso (full body)",
+             "Single self-contained milo for char/<gender>/outfits/torso/gen/. The name is "
+             "lowercased, a trailing '_resource' is dropped and any remaining underscores "
+             "are removed (maxpayne_resource -> maxpayne). This is the setup that loads "
+             "a full custom character from the torso slot with every other slot 'none'"),
+            ('legs', "Legs",
+             "Same naming rule as Torso (legs is also subject to the '_' resource rule)"),
+            ('feet', "Feet",
+             "Same naming rule as Torso (feet is also subject to the '_' resource rule)"),
+            ('other', "Hair / hat / other",
+             "Keep the file name as typed. Hair, hats and the other slots are loaded as a "
+             "single milo regardless of underscores"),
+        ),
+        default='torso',
+    )
+
     rb2_force_mat_defaults: BoolProperty(
         name="Force RB2 Material Defaults",
         description="Write the render-tuning material fields with the values observed in "
@@ -2118,6 +2142,13 @@ class EXPORT_OT_milo_scene(bpy.types.Operator, ExportHelper):
         if self.game == 'rb2':
             sub = box.box()
             sub.label(text="Rock Band 2 (PS3 only)", icon='ARMATURE_DATA')
+            if self.milo_type == 'character':
+                sub.prop(self, "rb2_outfit_slot")
+                if self.rb2_outfit_slot in RB2_SINGLE_FILE_SLOTS:
+                    item = rb2_outfit_item_name(self.filepath, self.rb2_outfit_slot)
+                    sub.label(text=f"Item name: '{item}' -> char/<gender>/outfits/"
+                                   f"{self.rb2_outfit_slot}/gen/{item}.milo_ps3",
+                              icon='INFO')
             sub.prop(self, "rb2_bone_export")
             sub.prop(self, "rb2_subdir_milo")
             sub.prop(self, "rb2_force_mat_defaults")
@@ -2881,10 +2912,29 @@ class EXPORT_OT_milo_scene(bpy.types.Operator, ExportHelper):
             return {'CANCELLED'}
 
         base, ext = os.path.splitext(self.filepath)
-        self.filepath = base + '.milo_ps3'
+        rb2_slot = self.rb2_outfit_slot if self.milo_type == 'character' else 'other'
+        if rb2_slot in RB2_SINGLE_FILE_SLOTS:
+            # The outfit loader opens <slot dir>/<item>.milo and DirLoader names the root
+            # after that file, so file name, root name and the parent of every mesh /
+            # top-level Trans must all be the same underscore-free item name. With a '_'
+            # the prefab cache also demands <base>/<base>_resource.milo and the item
+            # falls back to the previous outfit (or none).
+            typed = os.path.basename(base)
+            item = rb2_outfit_item_name(self.filepath, rb2_slot)
+            self.filepath = os.path.join(os.path.dirname(base), item + '.milo_ps3')
+            if item != typed:
+                _log(f"  RB2 {rb2_slot} item: renamed '{typed}' -> '{item}' (no underscores, "
+                     f"no '_resource', lowercase) so the game loads it as one milo.")
+        else:
+            self.filepath = base + '.milo_ps3'
         root_name = os.path.splitext(os.path.basename(self.filepath))[0]
 
         _log(f"===== Starting RB2 export: '{root_name}' -> {self.filepath} =====")
+        if rb2_slot in RB2_SINGLE_FILE_SLOTS:
+            _log(f"  Install as char/<gender>/outfits/{rb2_slot}/gen/{root_name}.milo_ps3 "
+                 f"(directly in {rb2_slot}/gen, not a subfolder) and reference it as "
+                 f"'{root_name}' in the prefab/outfit list. No {rb2_slot}.cfg is needed - "
+                 f"the game null-checks it.")
         _log("  Revisions: DirectoryMeta 25, ObjectDir 20, Character 12, RndDir 10, "
              "Mesh 34, Trans 9 (all byte-verified against retail PS3).")
         _log("  Mat revision 47, Tex revision 10 - RB2's own material revision, which "
@@ -2895,6 +2945,12 @@ class EXPORT_OT_milo_scene(bpy.types.Operator, ExportHelper):
         if resource_milo:
             sub_dirs = [resource_milo]
             _log(f"  ObjectDir subdir: {resource_milo}")
+            if rb2_slot in RB2_SINGLE_FILE_SLOTS:
+                _log(f"  NOTE: the subdir path is resolved relative to "
+                     f"char/<gender>/outfits/{rb2_slot}/ - e.g. the shared palettes are "
+                     f"'../../../colorpalettes.milo'. A path copied from a retail "
+                     f"<base>/<base>_resource.milo was written for a file one folder deeper "
+                     f"and will not resolve. Leave it blank for a self-contained item.")
         else:
             _log("  ObjectDir subdir: none (self-contained milo).")
 
@@ -3048,6 +3104,9 @@ class EXPORT_OT_milo_scene(bpy.types.Operator, ExportHelper):
                    f"{len(bone_trans_entries)} bone(s), {len(materials)} material(s), "
                    f"{len(textures)} texture(s), {total_verts} verts, {total_faces} tris "
                    f"-> {self.filepath} ({len(data)} bytes)")
+        if rb2_slot in RB2_SINGLE_FILE_SLOTS:
+            summary += (f". Install in outfits/{rb2_slot}/gen/ and use item name "
+                        f"'{root_name}'")
         _log(f"===== SUCCESS: {summary} =====")
         self.report({'INFO'}, summary)
         return {'FINISHED'}

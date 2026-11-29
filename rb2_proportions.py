@@ -864,9 +864,11 @@ def _duplicate_character(context, arm_obj, meshes, name):
     return coll
 
 
-def _capture_mesh(context, obj):
+def _capture_mesh(context, obj, drop_keys=None):
     """Writes the object's evaluated (posed, shape-keyed, armature-deformed) shape and
-    normals into its base mesh and drops the RB2 shape keys. Returns True if captured."""
+    normals into its base mesh and drops the RB2 shape keys (or `drop_keys`). Returns True
+    if captured."""
+    drop_keys = RB2_SHAPE_KEYS if drop_keys is None else drop_keys
     import numpy as np
     me = obj.data
     arm_index = max((i for i, m in enumerate(obj.modifiers) if m.type == 'ARMATURE'),
@@ -921,7 +923,7 @@ def _capture_mesh(context, obj):
         basis = np.empty(len(me.vertices) * 3)
         keys.reference_key.data.foreach_get('co', basis)
         for kb in keys.key_blocks:
-            if kb == keys.reference_key or kb.name in RB2_SHAPE_KEYS:
+            if kb == keys.reference_key or kb.name in drop_keys:
                 continue
             d = np.empty(len(me.vertices) * 3)
             kb.data.foreach_get('co', d)
