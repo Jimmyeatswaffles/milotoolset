@@ -56,6 +56,8 @@ from . import rb3_face
 from . import rb3_textures
 from . import rb3_character_importer
 from . import rb3_shader
+from . import lrb_textures
+from . import lrb_character_importer
 
 # `import *` skips names starting with underscore, so anything private that this file
 # calls directly (rather than through a public wrapper) has to be imported explicitly.
@@ -97,6 +99,7 @@ _ICON_FILES = {
     'DC3': "DC3.png",
     'RB2': "RB2.jpg",
     'TBRB': "TBRB.jpg",
+    'LRB': "LRB.jpg",      # LEGO Rock Band; LRB.png also works (see _register_icons)
     'PS3': "PS3.png",
     'XBOX360': "x360.png",
     'MILO_EXPORT': "miloexportandinporticon.png",
@@ -115,6 +118,14 @@ def _register_icons():
     pcoll = bpy.utils.previews.new()
     for key, filename in _ICON_FILES.items():
         path = os.path.join(icons_dir, filename)
+        if not os.path.exists(path):
+            # The same name with another image extension (LRB.png for LRB.jpg).
+            stem = os.path.splitext(filename)[0]
+            for ext in ('.png', '.jpg', '.jpeg'):
+                alt = os.path.join(icons_dir, stem + ext)
+                if os.path.exists(alt):
+                    path = alt
+                    break
         if os.path.exists(path):
             pcoll.load(key, path, 'IMAGE')
         else:
@@ -5326,6 +5337,15 @@ class TOPBAR_MT_milo_mesh_import(bpy.types.Menu):
         layout.operator(IMPORT_OT_gh2_meshes.bl_idname,
                         text="Guitar Hero 2 (.milo_xbox)",
                         icon_value=_milo_icon_id('GH2'))
+        layout.separator()
+        # RB2's formats with the minifig rig, per-mesh spaces and blend shapes - see
+        # lrb_character_importer.
+        layout.operator(lrb_character_importer.IMPORT_OT_lrb_meshes.bl_idname,
+                        text="LEGO Rock Band (.milo_xbox)",
+                        icon_value=_milo_icon_id('LRB'))
+        layout.operator(lrb_character_importer.IMPORT_OT_lrb_character.bl_idname,
+                        text="LEGO Rock Band Character (prefabs.dta) (Experimental)",
+                        icon_value=_milo_icon_id('LRB'))
 
 
 class TOPBAR_MT_milo_charclip_import(bpy.types.Menu):
@@ -5353,6 +5373,11 @@ class TOPBAR_MT_milo_charclip_import(bpy.types.Menu):
         layout.operator(IMPORT_OT_rb2_clip_set.bl_idname,
                         text="Rock Band 2 (.milo_xbox/.milo_ps3)",
                         icon_value=_milo_icon_id('RB2'))
+        # RB2's clip format, plus nested clip sets and the MeshBlendAnim face/hand
+        # shape-key clips (dc_clip_importer.IMPORT_OT_lrb_clip_set). RB2's entry is untouched.
+        layout.operator(IMPORT_OT_lrb_clip_set.bl_idname,
+                        text="LEGO Rock Band (.milo_xbox)",
+                        icon_value=_milo_icon_id('LRB'))
         # RB3-era CharClips (version 19), read by dc_clip_importer. Every clip in the file
         # becomes its own real-time Action, like the GDRB clip set.
         layout.operator(IMPORT_OT_dc1_clip_set.bl_idname,
@@ -5750,6 +5775,7 @@ classes = (
     IMPORT_OT_dc3_clip_set,
     IMPORT_OT_rb3_clip_set,
     IMPORT_OT_rb2_clip_set,
+    IMPORT_OT_lrb_clip_set,
     IMPORT_OT_dc_routine,
     IMPORT_OT_dc_lipsync,
     IMPORT_OT_gdrb_cameras,
@@ -5799,6 +5825,8 @@ def register():
     rb3_face.register()
     rb3_textures.register()
     rb3_character_importer.register()
+    lrb_textures.register()
+    lrb_character_importer.register()
     _register_coll_draw_handler()
     bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
     bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
@@ -5818,6 +5846,8 @@ def unregister():
     bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
     bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)
     _unregister_coll_draw_handler()
+    lrb_character_importer.unregister()
+    lrb_textures.unregister()
     rb3_character_importer.unregister()
     rb3_textures.unregister()
     rb3_face.unregister()

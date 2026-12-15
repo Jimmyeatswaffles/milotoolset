@@ -218,28 +218,37 @@ def parse_tex(data, name):
     have a 13-byte header and two flags, optimizeForPS3 and useExternalPath. The bitmap that
     follows is the same in both. Each layout is tried, and the one whose pixel data comes
     out exactly the size its dimensions predict is used - verified on all 18 textures in
-    the retail Dance Central 1 angel01.milo_xbox, every one landing exactly."""
+    the retail Dance Central 1 angel01.milo_xbox, every one landing exactly.
+
+    LEGO Rock Band writes a third revision-11 layout: RB3's 13-byte header, then an extra
+    u32 (0 in every retail texture) between bpp and the source path, one flag after the
+    type, and an RndBitmap revision 2 laid out exactly like revision 1 (no DC3 hash). That
+    is what its RndTex::PreLoad reads (`if (rev > 10) read u32`); verified on
+    ajameshead.milo_xbox and fender_stratacaster.milo_xbox, every texture landing exactly."""
     rev = struct.unpack_from('>I', data, 0)[0] if len(data) >= 4 else None
     if rev not in TEX_HEADER_END:
         raise TextureImportError(f"'{name}' is texture revision {rev}; only 10 (TBRB) and "
                                  f"11 (GDRB, RB3, Dance Central) are supported")
-    layouts = [(TEX_HEADER_END[rev], 1)]
+    layouts = [(TEX_HEADER_END[rev], 1, False, True)]
     if rev == 11:
-        layouts.append((TEX_HEADER_END_RB3, 2))
+        layouts.append((TEX_HEADER_END_RB3, 2, False, True))
+        layouts.append((TEX_HEADER_END_RB3, 1, True, False))     # LEGO Rock Band
     first_error = None
-    for header_end, flags in layouts:
+    for header_end, flags, pre_path_u32, bitmap_hash in layouts:
         try:
-            return _parse_tex_layout(data, name, header_end, flags)
+            return _parse_tex_layout(data, name, header_end, flags, pre_path_u32, bitmap_hash)
         except (TextureImportError, struct.error, IndexError) as e:
             first_error = first_error or e
     raise TextureImportError(str(first_error))
 
 
-def _parse_tex_layout(data, name, header_end, flags):
+def _parse_tex_layout(data, name, header_end, flags, pre_path_u32=False, bitmap_hash=True):
     r = _R(data)
     r.u32()
     r.p = header_end
     r.u32(); r.u32(); r.u32()            # width, height, bpp (repeated in the bitmap)
+    if pre_path_u32:
+        r.u32()                          # LEGO Rock Band: extra field (rev > 10), always 0
     r.sym()                              # source path
     r.f32()                              # mip bias
     tex_type = r.u32()
@@ -250,7 +259,7 @@ def _parse_tex_layout(data, name, header_end, flags):
                     render_target=True)
     bitmap_rev = r.u8()
     pad = 17
-    if bitmap_rev >= 2:
+    if bitmap_rev >= 2 and bitmap_hash:
         # Dance Central 3's RndBitmap revision 2: a 4-byte per-texture field (different on
         # every texture - most likely a hash) right after the revision, with the trailing
         # padding 4 bytes shorter. All 17 textures in tan01.milo_xbox land exactly with it.
@@ -258,12 +267,19 @@ def _parse_tex_layout(data, name, header_end, flags):
         pad = 13
     bpp = r.u8()
     enc = r.u32()
+    if not bitmap_hash:
+        # LEGO Rock Band: some encodings carry a flag above the low byte (0x218 on
+        # dummy_glasses.tex, a DXT5 whose pixels land exactly as DXT5).
+        enc &= 0xFF
     mips = r.u8()
     w = r.u16()
     h = r.u16()
     r.u16(); r.u16()                     # bytes per line, Wii field
     r.p += pad
-    if (tex_type & TEX_RENDERED) and (w == 0 and h == 0 or r.p >= len(data)):
+    if ((tex_type & TEX_RENDERED) or not bitmap_hash and w == 0 and h == 0) \
+            and (w == 0 and h == 0 or r.p >= len(data)):
+        # LEGO Rock Band's *_comp textures (dummy_legs_comp.tex) are 0x0 placeholders the
+        # game composites at runtime, stored without the render-target type bit.
         # A render target: the game draws into it at runtime, so there are no pixels to
         # decode. TBRB's head uses one as its normal map - the TexBlender's output.
         return dict(width=0, height=0, bpp=bpp, encoding=enc, mips=0, data=b'',

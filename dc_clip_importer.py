@@ -414,6 +414,8 @@ def read_dc_clips(filepath, game='DC1'):
     (version 19 with a header data tree and frame tables) or 'RB2'."""
     if game == 'RB2':
         return read_rb2_clips(filepath)
+    if game == 'LRB':
+        return read_lrb_clips(filepath)
     dir_name, raw = find_viseme_clips(filepath)
     clips, failed = [], []
     for name, chunk in raw.items():
@@ -863,3 +865,315 @@ class IMPORT_OT_rb3_clip_set(_IMPORT_OT_dc_clip_base):
     bl_idname = "import_scene.rb3_clip_set"
     bl_label = "Import RB3 CharClip Milo"
     _game = "RB3"
+
+
+# ---------------------------------------------------------------------------------------
+# LEGO Rock Band: RB2's clips, plus nested clip sets and MeshBlendAnim shape-key clips
+# ---------------------------------------------------------------------------------------
+#
+# LEGO Rock Band's clips are Rock Band 2's format (CharClipSamples version 14 around a
+# version-9 CharClip), so the RB2 header and sample readers serve them unchanged. Two things
+# are LRB's own, and are handled here only - the RB2 operator above runs exactly as before:
+#
+#   * Clips inside nested clip sets. The base characters (fusion/char/male_guitar ...) keep
+#     their strum clips in strum.set/ and the drum milo its kit clips in bass_drum/,
+#     snare_drum/ ..., which the RB2 reader (top-level entries only) never sees. Nested sets
+#     are searched only when the top level has no clips, so a song clip milo (banger,
+#     shell) reads exactly as the RB2 importer reads it.
+#
+#   * MeshBlendAnim (revision 1): shape-key animation paired with a clip by name,
+#     '<clip>_<mesh>.blendanim' - minifig_male_vocalist_win_nu01_Mouth_Blend0.blendanim
+#     drives Mouth_Blend0's shapes while that clip plays. After the object header, a 'blend'
+#     symbol (empty in retail) and an 'owner' symbol (whose keys are used), then
+#
+#         u32 key count, per key: f32 frame, u32 n, n x (u32 shape index, f32 weight)
+#
+#     Frames are 30 per second of clip time (beat x 10 at the clips' 3 beats a second).
+#     Every key's weights sum to 1.0 and the game shows sum(w_i x shape_i), so setting each
+#     shape key's value to its weight reproduces it exactly whatever the basis; a shape a key
+#     doesn't list weighs 0 there. Weights go negative (down to -2.0 on a brow), so the
+#     slider minimum is lowered to fit. Verified on banger.milo (39 of them, all ending
+#     exactly where their data says) and male_guitar's strum set.
+
+LRB_BLENDANIM_REV = 1
+LRB_BLENDANIM_FPS = 30.0
+
+
+def _lrb_walk(filepath):
+    """(top dir name, [(dir, type, name, bytes)]) for every object, nested dirs included."""
+    from .rb2_creator_textures import walk_milo
+    with open(filepath, 'rb') as f:
+        body = read_milo_container_body(f.read())
+    objs, metas = walk_milo(body)
+    top = metas[0][0].strip('/') if metas else ""
+    return top, [(d, t, n, body[a:z]) for d, t, n, a, z in objs]
+
+
+def read_lrb_clips(filepath):
+    """LEGO Rock Band clip milo -> same tuple as read_dc_clips. The RB2 reader first; when
+    it finds no clips at the top level, the clips of the nested sets (named '<set>/<clip>'
+    when two sets share a clip name)."""
+    from .anim_importer import _locate_bone_samples_wide
+    dir_name, clips, groups, failed = read_rb2_clips(filepath)
+    if clips:
+        return dir_name, clips, groups, failed
+    top, objs = _lrb_walk(filepath)
+    samples = [(d, n, data) for d, t, n, data in objs if t == 'CharClipSamples']
+    seen = {}
+    for _d, n, _data in samples:
+        seen[n] = seen.get(n, 0) + 1
+    clips, failed = [], list(failed)
+    for d, n, chunk in samples:
+        name = n if seen[n] == 1 else f"{d.strip('/').split('/')[-1]}/{n}"
+        try:
+            start, end, bps = _rb2_clip_header(chunk)
+            _off, full, one, _end = _locate_bone_samples_wide(chunk)
+        except Exception as e:
+            failed.append((name, str(e)))
+            continue
+        ns = max(full['num_samples'], 1 if one['samples'] else 0)
+        if ns == 0:
+            failed.append((name, "no samples"))
+            continue
+        clips.append(dict(name=name, fps=TABLE_RATE, full=full, one=one, num_samples=ns,
+                          seconds=(end - start) / bps, table=list(full['frame_times']),
+                          set=d.strip('/')))
+    groups = {}
+    for d, t, gname, data in objs:
+        if t != 'CharClipGroup':
+            continue
+        for c in clips:
+            base = c['name'].rsplit('/', 1)[-1]
+            if struct.pack('>I', len(base)) + base.encode('latin-1') in data:
+                groups.setdefault(c['name'], []).append(gname)
+    if clips:
+        _log(f"  LRB: no clips at the top level of '{top}' - read {len(clips)} from its "
+             f"nested set(s): {', '.join(sorted({c['set'] for c in clips}))}")
+    return top or dir_name, clips, groups, failed
+
+
+def _lrb_sym(b, o):
+    n = struct.unpack_from('>I', b, o)[0]
+    if n > 512 or o + 4 + n > len(b):
+        raise DCClipImportError("bad symbol")
+    return b[o + 4:o + 4 + n].decode('latin-1'), o + 4 + n
+
+
+def parse_lrb_blendanim(c):
+    """One MeshBlendAnim -> {'owner', 'keys': [(frame, {shape: weight})]}."""
+    if struct.unpack_from('>I', c, 0)[0] != LRB_BLENDANIM_REV:
+        raise DCClipImportError("not a MeshBlendAnim revision 1")
+    o = 4
+    if struct.unpack_from('>I', c, o)[0] != 2:
+        raise DCClipImportError("unexpected object header")
+    _type, o = _lrb_sym(c, o + 4)
+    o += 5
+    _blend, o = _lrb_sym(c, o)
+    owner, o = _lrb_sym(c, o)
+    nk = struct.unpack_from('>I', c, o)[0]; o += 4
+    if nk > 100000:
+        raise DCClipImportError("bad key count")
+    keys = []
+    for _ in range(nk):
+        frame, nw = struct.unpack_from('>fI', c, o); o += 8
+        if nw > 4096:
+            raise DCClipImportError("bad weight count")
+        ws = {}
+        for j in range(nw):
+            idx, w = struct.unpack_from('>If', c, o + 8 * j)
+            ws[idx] = ws.get(idx, 0.0) + w
+        o += 8 * nw
+        keys.append((frame, ws))
+    if o != len(c):
+        raise DCClipImportError("keys don't end the object")
+    return dict(owner=owner, keys=keys)
+
+
+def read_lrb_blendanims(filepath):
+    """{blendanim name: {'owner', 'keys'}} for every MeshBlendAnim in the milo, with an
+    owner's keys taken where a blendanim names another one as its owner."""
+    _top, objs = _lrb_walk(filepath)
+    out, failed = {}, []
+    for _d, t, n, data in objs:
+        if t != 'MeshBlendAnim':
+            continue
+        try:
+            out[n] = parse_lrb_blendanim(data)
+        except (DCClipImportError, struct.error) as e:
+            failed.append((n, str(e)))
+    for n, ba in out.items():
+        own = ba['owner']
+        if own and own != n and own in out:
+            ba['keys'] = out[own]['keys']
+    return out, failed
+
+
+def _lrb_base(name):
+    import re as _re
+    return _re.sub(r'\.\d{3}$', '', name)
+
+
+def _lrb_blend_meshes(arm):
+    """{mesh name without '.mesh': object} for the meshes deformed by the armature that
+    carry shape keys (the LRB character importer's blend meshes)."""
+    out = {}
+    for o in bpy.data.objects:
+        if o.type != 'MESH' or o.data.shape_keys is None:
+            continue
+        rigged = o.parent is arm or any(m.type == 'ARMATURE' and m.object is arm
+                                        for m in o.modifiers)
+        if not rigged:
+            continue
+        base = _lrb_base(o.name)
+        stem = base[:-len('.mesh')] if base.endswith('.mesh') else base
+        out.setdefault(stem, o)
+    return out
+
+
+def _lrb_key_block(obj, mesh_stem, index):
+    """Shape key `index` of a blend mesh, as the LRB character importer named it
+    ('<Mouth|Eye|Brow|LeftHand0 ...> NN'), falling back to its position after the basis."""
+    import re as _re
+    kbs = obj.data.shape_keys.key_blocks
+    stem = _re.sub(r'_?Blend\d*$', '', mesh_stem) or mesh_stem
+    kb = kbs.get(f"{stem} {index:02d}")
+    if kb is None and index + 1 < len(kbs):
+        kb = kbs[index + 1]
+    return kb
+
+
+def import_lrb_blendanims(context, arm, filepath, clip_names):
+    """Builds one shape-key Action per (clip, blend mesh): 'CLIP_<clip>_<mesh>'. Returns
+    (actions made, notes). The clip's bone Action lists them in 'lrb_shape_actions'."""
+    anims, failed = read_lrb_blendanims(filepath)
+    notes = [f"SKIPPED {n}: {r}" for n, r in failed]
+    if not anims:
+        return 0, notes
+    meshes = _lrb_blend_meshes(arm)
+    scene = context.scene
+    fps = scene.render.fps / max(scene.render.fps_base, 1e-6)
+    # Clip entries are named '<clip>.clip'; their blendanims '<clip>_<mesh>.blendanim'.
+    full_name = {}
+    for c in clip_names:
+        base = c.rsplit('/', 1)[-1]
+        full_name.setdefault(base[:-len('.clip')] if base.endswith('.clip') else base, c)
+    by_len = sorted(full_name, key=len, reverse=True)
+    made = 0
+    for name, ba in sorted(anims.items()):
+        stem = name[:-len('.blendanim')] if name.endswith('.blendanim') else name
+        clip = next((c for c in by_len if stem.startswith(c + '_')), None)
+        if clip is None:
+            notes.append(f"'{name}': no clip of that name in this milo - skipped")
+            continue
+        mesh = stem[len(clip) + 1:]
+        obj = meshes.get(mesh)
+        if obj is None:
+            notes.append(f"'{name}': no '{mesh}.mesh' with shape keys on '{arm.name}' - "
+                         f"import the character with Face Shape Keys on")
+            continue
+        if not ba['keys']:
+            notes.append(f"'{name}': no keys")
+            continue
+        shapes = sorted({i for _f, ws in ba['keys'] for i in ws})
+        blocks = {i: _lrb_key_block(obj, mesh, i) for i in shapes}
+        missing = [i for i, kb in blocks.items() if kb is None]
+        if missing:
+            notes.append(f"'{name}': '{obj.name}' has no shape key for shape(s) "
+                         f"{', '.join(map(str, missing))} - those are left out")
+        key = obj.data.shape_keys
+        action_name = f"CLIP_{clip}_{mesh}"
+        old = bpy.data.actions.get(action_name)
+        if old is not None:
+            bpy.data.actions.remove(old)
+        action = bpy.data.actions.new(action_name)
+        action["milo_clip"] = True
+        action["milo_clip_name"] = clip
+        action["milo_clip_game"] = "LRB"
+        action["lrb_blendanim"] = name
+        action["lrb_mesh"] = obj.name
+        action.use_fake_user = True
+        slot = action.slots.new(id_type='KEY', name=key.name)
+        cache = _CurveCache(_get_channelbag(action, slot))
+        lowest = 0.0
+        for frame, ws in ba['keys']:
+            f = 1.0 + frame / LRB_BLENDANIM_FPS * fps
+            for i in shapes:
+                kb = blocks.get(i)
+                if kb is None:
+                    continue
+                w = ws.get(i, 0.0)
+                lowest = min(lowest, w)
+                cache.key(f'key_blocks["{kb.name}"].value', 0, mesh, f, w, 'LINEAR')
+        # Shapes the clip never names weigh 0 throughout (the importer leaves a blend's
+        # default shape at 1.0, which a clip replaces).
+        used = {blocks[i].name for i in shapes if blocks.get(i) is not None}
+        for kb in key.key_blocks[1:]:
+            if kb.name not in used and kb.value != 0.0:
+                cache.key(f'key_blocks["{kb.name}"].value', 0, mesh, 1.0, 0.0, 'CONSTANT')
+        cache.finish()
+        if lowest < 0.0:
+            floor = max(-10.0, math.floor(lowest))
+            for i in shapes:
+                kb = blocks.get(i)
+                if kb is not None and kb.slider_min > floor:
+                    kb.slider_min = floor
+        bone_action = bpy.data.actions.get(f"CLIP_{full_name[clip]}")
+        if bone_action is not None:
+            linked = list(bone_action.get("lrb_shape_actions", []))
+            if action_name not in linked:
+                linked.append(action_name)
+            bone_action["lrb_shape_actions"] = linked
+        made += 1
+        notes.append(f"'{clip}': {mesh} - {len(ba['keys'])} key(s) over {len(shapes)} "
+                     f"shape(s) -> {action_name}"
+                     + (f" (weights down to {lowest:.2f})" if lowest < 0 else ""))
+    return made, notes
+
+
+class IMPORT_OT_lrb_clip_set(_IMPORT_OT_dc_clip_base):
+    """Import every animation clip in a LEGO Rock Band clip milo (song clips such as banger
+    and shell, or a base character's strum and drum clips) as its own Action on the active
+    armature, plus the face and hand shape-key animation (MeshBlendAnim) that goes with each
+    clip, as Actions on the minifig's blend meshes"""
+    bl_idname = "import_scene.lrb_clip_set"
+    bl_label = "Import LEGO Rock Band CharClip Milo"
+    _game = "LRB"
+    filename_ext = ".milo_xbox"
+    filter_glob: StringProperty(default="*.milo_xbox;*.milo_ps3;*.milo_wii", options={'HIDDEN'})
+
+    solve_arm_twist: BoolProperty(
+        name="Solve Twist Bones",
+        description="Compute twist bones with the standard forearm solver settings. The "
+                     "minifig rig has no twist bones, so this is off",
+        default=False,
+    )
+    import_blendanims: BoolProperty(
+        name="Face & Hand Shape Keys",
+        description="Also import each clip's MeshBlendAnim shape-key animation (mouth, eyes, "
+                     "brows, hands) as Actions on the character's blend meshes - "
+                     "'CLIP_<clip>_<mesh>'. Needs the character imported with Face Shape Keys",
+        default=True,
+    )
+
+    def execute(self, context):
+        result = super().execute(context)
+        if 'FINISHED' not in result or not self.import_blendanims:
+            return result
+        arm = context.active_object
+        try:
+            _dn, clips, _g, _f = read_lrb_clips(self.filepath)
+            made, notes = import_lrb_blendanims(context, arm, self.filepath,
+                                                [c['name'] for c in clips])
+        except Exception as e:
+            _log(f"  LRB shape-key clips failed: {e}")
+            self.report({'WARNING'}, f"Clips imported; shape-key clips failed: {e}")
+            return result
+        for n in notes:
+            _log(f"  {n}")
+        if made:
+            _log(f"  {made} shape-key Action(s): assign 'CLIP_<clip>_<mesh>' to that mesh's "
+                 f"shape keys alongside the clip's bone Action (listed on it as "
+                 f"lrb_shape_actions)")
+            self.report({'INFO'}, f"Clips imported, plus {made} shape-key Action(s) "
+                                  f"(see the log)")
+        return result

@@ -1127,7 +1127,7 @@ RB2_MESH_VERSION = 34
 RB2_VERTEX_SIZE = 80
 
 
-def _rb2_vertex_ok(chunk, o):
+def _rb2_vertex_ok(chunk, o, allow_zero_normals=False):
     try:
         x, y, z, w0, nx, ny, nz, w1 = struct.unpack_from('>8f', chunk, o)
         wts = struct.unpack_from('>4f', chunk, o + 32)
@@ -1135,15 +1135,20 @@ def _rb2_vertex_ok(chunk, o):
         return False
     if w0 != 0.0 or w1 != 0.0 or not all(abs(c) < 1e5 for c in (x, y, z)):
         return False
-    if abs(nx * nx + ny * ny + nz * nz - 1.0) > 0.02:
+    nn = nx * nx + ny * ny + nz * nz
+    # LEGO Rock Band's Mouth_Blend0 has 32 collapsed inner-mouth vertices whose normal is
+    # exactly (0, 0, 0); only callers that ask for it accept those (the content scan would
+    # otherwise find vertex blocks too easily in RB2 files).
+    if abs(nn - 1.0) > 0.02 and not (allow_zero_normals and nn == 0.0):
         return False
     if all(abs(w - 1.0) < 1e-6 for w in wts):
         return True             # a rigid mesh's placeholder weights; see parse_rb2_mesh_entry
     return all(-1e-4 <= w <= 1.0001 for w in wts) and abs(sum(wts) - 1.0) < 0.01
 
 
-def parse_rb2_mesh_entry(chunk, name):
-    """One RB2 RndMesh (version 34) -> the same record parse_mesh_entry returns."""
+def parse_rb2_mesh_entry(chunk, name, allow_zero_normals=False):
+    """One RB2 RndMesh (version 34) -> the same record parse_mesh_entry returns.
+    allow_zero_normals: accept vertices whose normal is (0, 0, 0) (LEGO Rock Band)."""
     version = _u32(chunk, 0)
     if version != RB2_MESH_VERSION:
         raise MeshImportError(f"RndMesh version {version} (expected {RB2_MESH_VERSION} for RB2)")
@@ -1154,10 +1159,11 @@ def parse_rb2_mesh_entry(chunk, name):
         vstart = p + 4
         if not 1 <= n <= 65535 or vstart + n * RB2_VERTEX_SIZE + 8 > len(chunk):
             continue
-        if not all(_rb2_vertex_ok(chunk, vstart + k * RB2_VERTEX_SIZE)
+        if not all(_rb2_vertex_ok(chunk, vstart + k * RB2_VERTEX_SIZE, allow_zero_normals)
                    for k in (0, n // 2, n - 1)):
             continue
-        if not all(_rb2_vertex_ok(chunk, vstart + k * RB2_VERTEX_SIZE) for k in range(n)):
+        if not all(_rb2_vertex_ok(chunk, vstart + k * RB2_VERTEX_SIZE, allow_zero_normals)
+                   for k in range(n)):
             continue
         o = vstart + n * RB2_VERTEX_SIZE
         fcount = _u32(chunk, o); o += 4
@@ -1237,8 +1243,9 @@ def parse_rb2_mesh_entry(chunk, name):
                 over_documented_bone_cap=bone_count > DOCUMENTED_MAX_BONES)
 
 
-def parse_rb2_meshes(filepath):
-    """(dir_name, meshes, failed) from an RB2 milo, finding the meshes by content."""
+def parse_rb2_meshes(filepath, allow_zero_normals=False):
+    """(dir_name, meshes, failed) from an RB2 milo, finding the meshes by content.
+    allow_zero_normals: see _rb2_vertex_ok (LEGO Rock Band passes True)."""
     with open(filepath, 'rb') as f:
         body = read_milo_container_body(f.read())
     rev, dir_type, dir_name, entries = _read_dir_entries(body)
@@ -1257,7 +1264,7 @@ def parse_rb2_meshes(filepath):
         if len(chunk) < 64 or _u32(chunk, 0) != RB2_MESH_VERSION:
             continue
         try:
-            m = parse_rb2_mesh_entry(chunk, "")
+            m = parse_rb2_mesh_entry(chunk, "", allow_zero_normals)
         except MeshImportError as e:
             failed.append((f"object at {a:#x}", str(e)))
             continue
@@ -1276,7 +1283,42 @@ def parse_rb2_meshes(filepath):
         meshes.append(m)
     if not meshes:
         raise MeshImportError("no Rock Band 2 meshes (RndMesh version 34) found")
+    _resolve_group_parents(body, entries, meshes, starts)
     return dir_name, meshes, failed
+
+
+def _resolve_group_parents(body, entries, meshes, starts):
+    """Rigid meshes whose transform parent is a Group get that Group's own parent instead,
+    when it is one of the file's bones. LEGO Rock Band's instruments are built this way:
+    every mesh of fender_stratacaster hangs from guitar_fenderstratocaster.grp, and the
+    group hangs from Instrument_Joint.mesh (a child of Hips). The meshes' stored world
+    transforms already include the group's offset, so only the binding changes - without
+    it the guitar is placed right but doesn't follow the joint when posed. A Group's
+    chunk is recognised by its own Trans data (whose parent is a bone) and by listing the
+    mesh among its objects."""
+    groups = {n for t, n in entries if t == 'Group'}
+    bones = {n for t, n in entries if t == 'Trans'}
+    wanted = {m.get('trans_parent') for m in meshes
+              if not m.get('bone_names') and m.get('trans_parent') in groups}
+    if not wanted or not bones:
+        return
+    group_parent = {}
+    for a, b in zip(starts, starts[1:]):
+        chunk = body[a:b - 4]
+        if len(chunk) < 120 or len(chunk) > 65536:
+            continue
+        tr = _find_trans(chunk, len(chunk))
+        if tr is None or tr[2] not in bones:
+            continue
+        for m in meshes:
+            g = m.get('trans_parent')
+            if g in wanted and g not in group_parent and m['name'].encode('latin-1') in chunk:
+                group_parent[g] = tr[2]
+    for m in meshes:
+        g = m.get('trans_parent')
+        if g in group_parent and not m.get('bone_names'):
+            m['group_parent'] = g
+            m['trans_parent'] = group_parent[g]
 
 
 def parse_gdrb_meshes(filepath):

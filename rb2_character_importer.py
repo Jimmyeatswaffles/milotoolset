@@ -1206,6 +1206,14 @@ class MiloToolsetPreferences(bpy.types.AddonPreferences):
                     "containing 'char'). The Rock Band 3 character importer finds the "
                     "skeleton, the deform milo and every outfit and instrument milo here")
 
+    lrb_extracted_dir: StringProperty(
+        name="LEGO Rock Band Dump",
+        subtype='DIR_PATH',
+        description="Folder holding LEGO Rock Band's extracted game files (the one "
+                    "containing 'char'). The LEGO Rock Band character importer finds every "
+                    "outfit, resource and instrument milo, the colour palettes and the "
+                    "English locale here")
+
     def draw(self, context):
         layout = self.layout
         layout.label(text="Location of Rock Band 2 extracted files (for the Rock Band 2 "
@@ -1214,6 +1222,9 @@ class MiloToolsetPreferences(bpy.types.AddonPreferences):
         layout.label(text="Location of the Rock Band 3 Xbox 360 dump (for the Rock Band 3 "
                           "character importer):")
         layout.prop(self, "rb3_extracted_dir", text="")
+        layout.label(text="Location of the LEGO Rock Band dump (for the LEGO Rock Band "
+                          "character importer):")
+        layout.prop(self, "lrb_extracted_dir", text="")
 
 
 def extracted_root(context):

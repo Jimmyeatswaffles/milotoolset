@@ -113,7 +113,10 @@ PALETTE_MILO_NAMES = ("colorpalettes.milo_xbox", "colorpalettes.milo_ps3",
 # DataArray node types used by the directory properties.
 _DA_INT, _DA_FLOAT, _DA_OBJECT, _DA_SYMBOL, _DA_STRING = 0, 1, 4, 5, 0x12
 _PROP_KEYS = ('target', 'diffuse_tex', 'two_color_mask', 'two_color', 'normal_map',
-              'specular_map', 'specular_rgb', 'specular_power')
+              'specular_map', 'specular_rgb', 'specular_power',
+              # LEGO Rock Band: the artwork behind a runtime-composited diffuse_tex
+              # (mcqueentop.tex behind mcqueentop_comp.tex). Never present in RB2 milos.
+              'custom_diffuse_tex')
 _TEX_KEYS = ('diffuse_tex', 'two_color_mask', 'normal_map', 'specular_map')
 MAT_REVISION_RB2 = 47
 BLEND_ADD, BLEND_SRC_ALPHA, BLEND_PREMULT = 2, 3, 7
