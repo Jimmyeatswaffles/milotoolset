@@ -1317,14 +1317,14 @@ def apply_material_colors(mat, context=None):
         return
     if pg.kind in CHARACTER_PALETTES:
         scn = _scene(context)
-        idx = scn.rb2cc.skin_index if pg.kind == 'SKIN' else scn.rb2cc.eye_index
+        idx = character_index(pg, pg.kind, scn)
         rgb = _palette_color(context, CHARACTER_PALETTES[pg.kind], idx)
         if rgb is not None:
             node.inputs["Color 1"].default_value = (*[_srgb_to_linear(c) for c in rgb], 1.0)
         node.inputs["Use Color 2"].default_value = 0.0
         tint = nt.nodes.get("RB2CC_MakeupTint")
         if tint is not None and pg.kind == 'SKIN':
-            trgb = _palette_color(context, OVERLAY_PALETTE, scn.rb2cc.skin_index)
+            trgb = _palette_color(context, OVERLAY_PALETTE, character_index(pg, 'SKIN', scn))
             if trgb is not None:
                 tint.outputs[0].default_value = (*[_srgb_to_linear(c) for c in trgb], 1.0)
         return
@@ -1612,9 +1612,57 @@ def bake_material(mat):
     return img, ""
 
 
+_EXPORT_SLOT_KEYS = ('blend', 'z_mode', 'alpha_cut', 'alpha_threshold', 'specular_rgb',
+                     'specular_power', 'tex_wrap', 'cull', 'prelit', 'intensify',
+                     'use_environ')
+
+
+def fill_export_settings(mat, sl, images):
+    """Fills the material's Rock Band Material Export Settings (gltfmilo_settings) from an
+    imported slot: the Mat's own values (colour, blend, z-mode, alpha cut, specular...) and
+    the decoded diffuse / normal / specular images, so an imported character's materials
+    show - and would export with - the game's values, as the GDRB / TBRB / RB3 importers
+    already do. images: {'diffuse' / 'normal' / 'specular': image or None}."""
+    if getattr(mat, 'gltfmilo_settings', None) is None:
+        return
+    from .texture_importer import fill_material_settings
+    slots = {}
+    if sl.get('mat_color') is not None:
+        slots['color'] = tuple(sl['mat_color'])
+    for k in _EXPORT_SLOT_KEYS:
+        v = sl.get(k)
+        if v is not None:
+            slots[k] = v
+    try:
+        fill_material_settings(mat, slots, {k: v for k, v in images.items() if v is not None})
+    except Exception as e:
+        _log(f"  '{mat.name}': export settings not filled ({e})")
+
+
+def _export_diffuse(mat, img):
+    """Points the export settings' diffuse at img, remembering the live one once."""
+    st = getattr(mat, 'gltfmilo_settings', None)
+    if st is None:
+        return
+    if "rb2_live_export_diffuse" not in mat:
+        mat["rb2_live_export_diffuse"] = st.diffuse_tex.name if st.diffuse_tex else ""
+    st.diffuse_tex = img
+
+
+def _restore_export_diffuse(mat):
+    st = getattr(mat, 'gltfmilo_settings', None)
+    if st is None or "rb2_live_export_diffuse" not in mat:
+        return
+    name = mat["rb2_live_export_diffuse"]
+    st.diffuse_tex = bpy.data.images.get(name) if name else None
+    del mat["rb2_live_export_diffuse"]
+
+
 def use_baked(mat, img):
     """Points the material's base colour (and alpha, when it's used) at the baked image,
-    remembering what fed them so the live colours can be restored."""
+    remembering what fed them so the live colours can be restored. The export settings'
+    diffuse follows, so exporting a baked character writes the baked colours."""
+    _export_diffuse(mat, img)
     nt = mat.node_tree
     bsdf = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
     base = bsdf.inputs.get('Base Color')
@@ -1655,6 +1703,7 @@ def restore_live(mat):
     baked = nt.nodes.get(BAKED_NODE)
     if baked is not None:
         nt.nodes.remove(baked)
+    _restore_export_diffuse(mat)
     for k in ("rb2_baked", "rb2_live_sources"):
         if k in mat:
             del mat[k]
@@ -1757,6 +1806,62 @@ def _kind_update(self, context):
     apply_material_colors(self.id_data, context)
 
 
+def character_index(pg, kind, scn=None):
+    """The skin / eye palette index a material uses: its character's own (set by the
+    character importer, so several characters in one scene keep their own skin tone)
+    or, for materials not tied to a character, the scene-wide pick."""
+    own = pg.char_skin_index if kind == 'SKIN' else pg.char_eye_index
+    if own >= 0:
+        return own
+    scn = scn or _scene()
+    return scn.rb2cc.skin_index if kind == 'SKIN' else scn.rb2cc.eye_index
+
+
+def character_materials(mat):
+    """Every RB2 material sharing `mat`'s character (just `mat` when it has none)."""
+    tag = mat.rb2cc.character
+    if not tag:
+        return [mat]
+    return [m for m in bpy.data.materials
+            if getattr(m, 'rb2cc', None) is not None and m.rb2cc.character == tag]
+
+
+def set_character_index(mat, kind, value):
+    """Sets one character's skin / eye index on all of its materials and recolours them."""
+    prop = 'char_skin_index' if kind == 'SKIN' else 'char_eye_index'
+    for m in character_materials(mat):
+        m.rb2cc[prop] = int(value)
+        if m.rb2cc.loaded and m.rb2cc.kind == kind:
+            apply_material_colors(m)
+
+
+def _material_character_accessors(kind):
+    palette = CHARACTER_PALETTES[kind]
+
+    def items(self, context):
+        return _color_items(palette)
+
+    def get(self):
+        cols = _palettes().get(palette)
+        i = character_index(self, kind)
+        return i if cols and 0 <= i < len(cols) else 0
+
+    def set_(self, value):
+        mat = self.id_data
+        if not self.character:
+            # not tied to a character: behaves like the scene-wide pick
+            scn = _scene()
+            setattr(scn.rb2cc, 'skin_color' if kind == 'SKIN' else 'eye_color',
+                    str(value))
+            return
+        set_character_index(mat, kind, value)
+    return items, get, set_
+
+
+_msk_i, _msk_g, _msk_s = _material_character_accessors('SKIN')
+_mey_i, _mey_g, _mey_s = _material_character_accessors('EYES')
+
+
 class RB2CCMaterialSettings(bpy.types.PropertyGroup):
     loaded: BoolProperty(default=False)
     kind: EnumProperty(name="Colour Source", items=KIND_ITEMS, default='ITEM',
@@ -1789,6 +1894,22 @@ class RB2CCMaterialSettings(bpy.types.PropertyGroup):
                          description="Colour 1 - the item's main colour")
     color2: EnumProperty(name="Color 2", items=_ci2, get=_cg2, set=_cs2,
                          description="Colour 2 - where the diffuse alpha is white")
+    # Per-character skin / eye colour. -1: follow the scene-wide pick (materials loaded
+    # by hand); the character importer sets them so characters don't share one tone.
+    character: StringProperty(name="Character",
+                              description="The imported character this material belongs "
+                                          "to; its skin and eye colours are shared only "
+                                          "with that character's materials")
+    char_skin_index: IntProperty(default=-1, min=-1)
+    char_eye_index: IntProperty(default=-1, min=-1)
+    char_skin_color: EnumProperty(name="Skin Tone", items=_msk_i, get=_msk_g, set=_msk_s,
+                                  description="This character's skin tone (skin.pal), "
+                                              "applied to every material of the character "
+                                              "using Skin")
+    char_eye_color: EnumProperty(name="Eye Colour", items=_mey_i, get=_mey_g, set=_mey_s,
+                                 description="This character's eye colour (eyes.pal), "
+                                             "applied to every material of the character "
+                                             "using Eyes")
 
 
 def color_count(pg):
@@ -1829,7 +1950,9 @@ def _character_color_accessors(kind):
         self[prop] = value
         for mat in bpy.data.materials:
             pg = getattr(mat, 'rb2cc', None)
-            if pg is not None and pg.loaded and pg.kind == kind:
+            # imported characters keep their own colour (char_*_index); only materials
+            # not tied to a character follow the scene-wide pick
+            if pg is not None and pg.loaded and pg.kind == kind and not pg.character:
                 apply_material_colors(mat)
     return items, get, set_
 
@@ -2011,6 +2134,10 @@ def dress_jobs(context, info, jobs, filepath, flip_green=True, choice_indices=No
             rebuild_makeup(m, context)
         apply_material_colors(m, context)
         m["milo_material"] = sl['target']
+        fill_export_settings(m, sl, dict(
+            diffuse=image(sl, 'diffuse_tex', 'diffuse'),
+            normal=image(sl, 'normal_map', 'normal'),
+            specular=image(sl, 'specular_map', 'specular')))
         if sl.get('fur'):
             from .rb2_fur import apply_fur
             users = [o for o in bpy.data.objects if o.type == 'MESH'
@@ -2375,10 +2502,15 @@ class MATERIAL_PT_rb2cc(bpy.types.Panel):
             if not have_pals:
                 box.label(text="Set 'Color Palettes Milo' to pick colours", icon='ERROR')
                 return
-            box.template_icon_view(scn.rb2cc, "skin_color" if skin else "eye_color",
-                                   show_labels=True, scale=4.0, scale_popup=3.0)
-            box.label(text="Shared by the whole character - also under Character Skin & "
-                           "Eyes", icon='INFO')
+            if pg.character:
+                box.template_icon_view(pg, "char_skin_color" if skin else "char_eye_color",
+                                       show_labels=True, scale=4.0, scale_popup=3.0)
+                box.label(text=f"Shared by character '{pg.character}' only", icon='INFO')
+            else:
+                box.template_icon_view(scn.rb2cc, "skin_color" if skin else "eye_color",
+                                       show_labels=True, scale=4.0, scale_popup=3.0)
+                box.label(text="Shared by every material not tied to an imported "
+                               "character - also under Character Skin & Eyes", icon='INFO')
             if skin and mat.get("rb2_makeup_rects"):
                 rects = json.loads(mat["rb2_makeup_rects"])
                 state = json.loads(mat.get("rb2_makeup", "{}"))
@@ -2458,6 +2590,15 @@ class MATERIAL_PT_rb2cc_character(bpy.types.Panel):
         used = {mat.rb2cc.kind for mat in bpy.data.materials
                 if getattr(mat, 'rb2cc', None) is not None and mat.rb2cc.loaded}
         have_pals = bool(_palettes(context))
+        # The active material's character, if it came from the character importer: its
+        # skin and eyes are edited on their own so other characters keep theirs.
+        amat = context.material
+        tag = amat.rb2cc.character if amat is not None and getattr(amat, 'rb2cc', None) \
+            else ""
+        if tag:
+            layout.label(text=f"Character: {tag}", icon='ARMATURE_DATA')
+            own = character_materials(amat)
+            used = {m.rb2cc.kind for m in own if m.rb2cc.loaded}
         row = layout.row()
         for kind, prop, label in (('SKIN', "skin_color", "Skin Tone"),
                                   ('EYES', "eye_color", "Eye Colour")):
@@ -2465,11 +2606,16 @@ class MATERIAL_PT_rb2cc_character(bpy.types.Panel):
             col.enabled = have_pals and kind in used
             col.label(text=label)
             if col.enabled:
-                col.template_icon_view(scn.rb2cc, prop, show_labels=True, scale=4.0,
-                                       scale_popup=3.0)
-                n = sum(1 for mat in bpy.data.materials
-                        if getattr(mat, 'rb2cc', None) is not None and mat.rb2cc.loaded
-                        and mat.rb2cc.kind == kind)
+                if tag:
+                    col.template_icon_view(amat.rb2cc, "char_" + prop, show_labels=True,
+                                           scale=4.0, scale_popup=3.0)
+                    n = sum(1 for m in own if m.rb2cc.loaded and m.rb2cc.kind == kind)
+                else:
+                    col.template_icon_view(scn.rb2cc, prop, show_labels=True, scale=4.0,
+                                           scale_popup=3.0)
+                    n = sum(1 for mat in bpy.data.materials
+                            if getattr(mat, 'rb2cc', None) is not None and mat.rb2cc.loaded
+                            and mat.rb2cc.kind == kind and not mat.rb2cc.character)
                 col.label(text=f"{n} material(s)")
             else:
                 col.label(text="No materials yet" if have_pals else "No palettes loaded")

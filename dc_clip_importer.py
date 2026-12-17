@@ -848,13 +848,12 @@ class IMPORT_OT_rb2_clip_set(_IMPORT_OT_dc_clip_base):
     filename_ext = ".milo_xbox"
     filter_glob: StringProperty(default="*.milo_xbox;*.milo_ps3", options={'HIDDEN'})
 
-    # No RB2 skeleton or character milo has been available to check the twist solvers'
-    # settings against, as was done for GDRB and Dance Central, so this starts off.
+    # On by default like the other games: without it RB2's forearm twist bones stay at
+    # rest and the wrists candy-wrap on every clip.
     solve_arm_twist: BoolProperty(
         name="Solve Twist Bones",
-        description="Compute twist bones with the standard forearm solver settings. Off by "
-                     "default for Rock Band 2: its settings haven't been verified",
-        default=False,
+        description="Compute twist bones with the standard forearm solver settings",
+        default=True,
     )
 
 

@@ -1049,7 +1049,13 @@ def _swap_for(lib, cfgs, mat_name, mat_slots):
 def dress_material(mat, lib, cfgs, piece_colors, gender, skin=None, output_prefix=""):
     """Gives one imported material its textures and tint. skin: dict with 'skin_color',
     'normal_suffix', 'head_types', 'skin_cfg', 'head_controllers' for the skin materials.
-    Returns a short note for the log."""
+    Returns a short note for the log.
+
+    skin['tag'] (the character's armature name) prefixes every generated image, so two
+    characters in one scene each get their own composites - without it the second import
+    redrew the first one's face / skin images (same names) with its own colours."""
+    tag = (skin or {}).get('tag') or ''
+    output_prefix = f"{tag}{output_prefix}"
     game = mat.get("milo_material") or mat.name
     _p, c = lib.find(game, 'Mat')
     slots = None
@@ -1090,7 +1096,7 @@ def dress_material(mat, lib, cfgs, piece_colors, gender, skin=None, output_prefi
             nrm = head_normal(lib, gender, skin.get('head_types') or {},
                               skin.get('head_controllers'))
             if nrm is not None:
-                images['normal'] = image_from_rgba(f"{gender}_head_rb3_normal", nrm,
+                images['normal'] = image_from_rgba(f"{tag}{gender}_head_rb3_normal", nrm,
                                                    'Non-Color')
                 note.append("head normal composite")
         else:
@@ -1151,7 +1157,7 @@ def dress_material(mat, lib, cfgs, piece_colors, gender, skin=None, output_prefi
             state = dict(lib=lib.paths, diffuse=sw['diffuse'], interp=sw['interp'],
                          mask=sw['mask'], pal1=sw['pal1'], opt1=sw['opt1'], pal2=sw['pal2'],
                          opt2=sw['opt2'], textures=[],
-                         output=f"{(sw['diffuse']).rsplit('.', 1)[0]}_rb3_output",
+                         output=f"{tag}{(sw['diffuse']).rsplit('.', 1)[0]}_rb3_output",
                          colors=[skin['skin_color'], 0, 0])
             if '_head_' in (sw['diffuse'] or ''):
                 state['makeup'] = list(skin.get('makeup') or [])
@@ -1181,7 +1187,8 @@ def dress_material(mat, lib, cfgs, piece_colors, gender, skin=None, output_prefi
         _log(f"RB3 textures: '{mat.name}' node tree not built ({e})")
     if is_skin:
         mat["rb3_skin"] = json.dumps(dict(part=SKIN_MATS[game][1], lib=lib.paths,
-                                          controllers=skin.get('head_controllers')))
+                                          controllers=skin.get('head_controllers'),
+                                          tag=tag))
     if state is not None:
         mat[_STATE] = json.dumps(state)
         tp = mat.rb3_tint
@@ -1291,7 +1298,8 @@ def update_head_normal(arm_obj, gender, types):
         nrm = head_normal(lib, gender, types, info.get('controllers'))
         if nrm is None:
             continue
-        img = image_from_rgba(f"{gender}_head_rb3_normal", nrm, 'Non-Color')
+        img = image_from_rgba(f"{info.get('tag', '')}{gender}_head_rb3_normal", nrm,
+                              'Non-Color')
         _set_role(mat, 'normal', img)
         n += 1
     arm_obj["rb3_head_norm_types"] = key
@@ -1449,21 +1457,175 @@ def bake_image(src, done):
     return img
 
 
-def bake_material(mat, done):
-    """Points the material at frozen copies of its generated images. Returns how many."""
+# ---------------------------------------------------------------------------------------
+# Detail normal -> normal map
+# ---------------------------------------------------------------------------------------
+# RB3 adds a tiled detail normal map (skin_detail_normals: the skin pores) to the normal
+# map at runtime: X = x + s*dx, Y = y + s*dy, Z = (1 - x^2 - y^2) + s*(1 - dx^2 - dy^2),
+# with the detail sampled at UV x normalDetailTiling (see rb3_shader). The exporter writes
+# no normalDetailMap, so an exported character loses that detail unless it is baked into
+# its own normal texture - done here, with the game's formula, at the normal map's size.
+
+_DETAIL_LIVE_KEY = "rb3_live_detail_strength"
+_DETAIL_SOCKET = "Detail Strength"
+
+
+def _material_normal_image(mat):
+    s = getattr(mat, 'gltfmilo_settings', None)
+    img = getattr(s, 'normal_tex', None) if s is not None else None
+    if img is None and mat.node_tree is not None:
+        n = mat.node_tree.nodes.get("Milo_Normal")
+        img = getattr(n, 'image', None) if n is not None else None
+    return img
+
+
+def _material_detail_image(mat):
+    nt = mat.node_tree
+    if nt is not None:
+        for name in ("Milo_DetailNormal", "MiloRB3_DetailNormal"):
+            n = nt.nodes.get(name)
+            if n is not None and getattr(n, 'image', None) is not None:
+                return n.image
+    img = bpy.data.images.get(mat.get("milo_rb3_detail_image", "") or "")
+    if img is not None:
+        return img
+    tex = mat.get("milo_normal_detail_map") or ""
+    if tex:
+        for cand in bpy.data.images:
+            if cand.get("milo_texture") == tex and cand.get("milo_colorspace") == 'Non-Color':
+                return cand
+    return None
+
+
+def _image_array(img):
+    w, h = img.size
+    px = np.empty(w * h * 4, dtype=np.float32)
+    img.pixels.foreach_get(px)
+    return px.reshape(h, w, 4)            # bottom row first, like UV v
+
+
+def _sample_tiled(arr, u, v):
+    """Bilinear, wrapping sample of arr (h, w, c) at UVs u, v (any shape)."""
+    h, w = arr.shape[:2]
+    x = u * w - 0.5
+    y = v * h - 0.5
+    x0 = np.floor(x).astype(np.int64)
+    y0 = np.floor(y).astype(np.int64)
+    fx = (x - x0)[..., None]
+    fy = (y - y0)[..., None]
+    x0 %= w
+    y0 %= h
+    x1 = (x0 + 1) % w
+    y1 = (y0 + 1) % h
+    top = arr[y0, x0] * (1.0 - fx) + arr[y0, x1] * fx
+    bot = arr[y1, x0] * (1.0 - fx) + arr[y1, x1] * fx
+    return top * (1.0 - fy) + bot * fy
+
+
+def detail_into_normal(normal_img, detail_img, strength, tiling, done):
+    """A new image: normal_img with detail_img blended in the way RB3 does at runtime.
+    Made once per (normal, detail, strength, tiling) per bake run."""
+    key = (normal_img.name, detail_img.name, round(float(strength), 5),
+           round(float(tiling), 5))
+    if key in done:
+        return done[key]
+    nrm = _image_array(normal_img)
+    det = _image_array(detail_img)
+    h, w = nrm.shape[:2]
+    v, u = np.meshgrid((np.arange(h, dtype=np.float32) + 0.5) / h,
+                       (np.arange(w, dtype=np.float32) + 0.5) / w, indexing='ij')
+    d = _sample_tiled(det[..., :2], u * tiling, v * tiling)
+    x = nrm[..., 0] * 2.0 - 1.0
+    y = nrm[..., 1] * 2.0 - 1.0
+    dx = d[..., 0] * 2.0 - 1.0
+    dy = d[..., 1] * 2.0 - 1.0
+    z = np.clip(1.0 - x * x - y * y, 0.0, 1.0)
+    dz = np.clip(1.0 - dx * dx - dy * dy, 0.0, 1.0)
+    X = x + strength * dx
+    Y = y + strength * dy
+    Z = z + strength * dz
+    ln = np.sqrt(X * X + Y * Y + Z * Z)
+    ln[ln < 1e-6] = 1.0
+    out = np.empty_like(nrm)
+    out[..., 0] = (X / ln + 1.0) * 0.5
+    out[..., 1] = (Y / ln + 1.0) * 0.5
+    out[..., 2] = (Z / ln + 1.0) * 0.5
+    out[..., 3] = nrm[..., 3]
+    digest = hashlib.md5(repr(key).encode()).hexdigest()[:6]
+    name = f"{normal_img.name}_detail_{digest}_baked"
+    old = bpy.data.images.get(name)
+    if old is not None:
+        bpy.data.images.remove(old)
+    img = bpy.data.images.new(name, width=w, height=h, alpha=True)
+    img.colorspace_settings.name = 'Non-Color'
+    try:
+        img.alpha_mode = normal_img.alpha_mode
+    except (AttributeError, TypeError):
+        pass
+    img.pixels.foreach_set(np.ascontiguousarray(out, dtype=np.float32).ravel())
+    img.update()
+    img["rb3_baked_from"] = normal_img.name
+    img["rb3_detail_baked"] = True
+    done[key] = img
+    return img
+
+
+def _set_detail_strength(mat, value):
+    """Detail strength on the material settings and every shader node using it."""
+    s = getattr(mat, 'gltfmilo_settings', None)
+    if s is not None:
+        s.normal_detail_strength = value
+    if mat.node_tree is not None:
+        for n in mat.node_tree.nodes:
+            sock = n.inputs.get(_DETAIL_SOCKET) if hasattr(n, 'inputs') else None
+            if sock is not None and not sock.is_linked:
+                sock.default_value = value
+
+
+def bake_material(mat, done, bake_detail=False):
+    """Points the material at frozen copies of its generated images. With bake_detail, its
+    normal map also gets the detail normal map blended in (and the material's own detail
+    strength is zeroed while baked, so it isn't applied twice). Returns how many."""
     if mat.get(BAKED_KEY):
         restore_live(mat)                     # bake from the live images, not an old bake
     if mat.get(_STATE):
         recompose(mat)                        # the current colours
     slots = _generated_slots(mat)
+    detail_nrm = None
+    live_normal = None
+    strength = 0.0
+    if bake_detail:
+        st = getattr(mat, 'gltfmilo_settings', None)
+        strength = float(getattr(st, 'normal_detail_strength', 0.0) or 0.0)
+        det = _material_detail_image(mat) if strength > 0.0 else None
+        live_normal = _material_normal_image(mat) if det is not None else None
+        if live_normal is not None and det is not None:
+            tiling = float(mat.get("milo_normal_detail_tiling", 1.0) or 1.0)
+            try:
+                detail_nrm = detail_into_normal(live_normal, det, strength, tiling, done)
+            except Exception as e:
+                _log(f"RB3 bake: '{mat.name}' detail normal not baked ({e})")
+                detail_nrm = None
+        if detail_nrm is not None:
+            # the normal slots, generated or not (body normals are plain textures)
+            slots = dict(slots)
+            slots.setdefault('set:normal_tex', live_normal)
+            if mat.node_tree is not None and mat.node_tree.nodes.get("Milo_Normal"):
+                slots.setdefault('node:Milo_Normal', live_normal)
     if not slots:
         return 0
     live = {}
     for slot, src in slots.items():
         live[slot] = src.name
-        _assign(mat, slot, bake_image(src, done))
+        if detail_nrm is not None and src == live_normal:
+            _assign(mat, slot, detail_nrm)
+        else:
+            _assign(mat, slot, bake_image(src, done))
     mat[_LIVE_KEY] = json.dumps(live)
     mat[BAKED_KEY] = True
+    if detail_nrm is not None:
+        mat[_DETAIL_LIVE_KEY] = strength
+        _set_detail_strength(mat, 0.0)
     _sync(mat)
     return len(slots)
 
@@ -1474,6 +1636,9 @@ def restore_live(mat):
         img = bpy.data.images.get(name)
         if img is not None:
             _assign(mat, slot, img)
+    if _DETAIL_LIVE_KEY in mat:
+        _set_detail_strength(mat, float(mat[_DETAIL_LIVE_KEY]))
+        del mat[_DETAIL_LIVE_KEY]
     for k in (BAKED_KEY, _LIVE_KEY):
         if k in mat:
             del mat[k]
@@ -1500,6 +1665,13 @@ class MATERIAL_OT_rb3_bake_all(bpy.types.Operator):
         name="Use Baked Textures in Materials", default=True,
         description="Connect each material to its baked textures, so exporters see plain "
                     "textured materials ('Restore Live Textures' undoes it)")
+    bake_detail_normal: BoolProperty(
+        name="Bake Detail Normal Map Into Normal Texture", default=True,
+        description="Blend each material's tiled detail normal map (the skin pore noise "
+                    "RB3 adds to characters at runtime) into its normal texture, the way "
+                    "the game does, so an exported character keeps that detail. The "
+                    "material's own detail strength is set to 0 while baked so it isn't "
+                    "applied twice")
 
     def invoke(self, context, event):
         return context.window_manager.invoke_props_dialog(self, width=420)
@@ -1515,7 +1687,7 @@ class MATERIAL_OT_rb3_bake_all(bpy.types.Operator):
         done, baked, failed = {}, [], []
         for m in mats:
             try:
-                n = bake_material(m, done)
+                n = bake_material(m, done, bake_detail=self.bake_detail_normal)
             except Exception as e:
                 failed.append(f"{m.name}: {e}")
                 continue
@@ -1537,7 +1709,8 @@ class MATERIAL_OT_rb3_bake_all(bpy.types.Operator):
             except RuntimeError:
                 pass
         _log(f"RB3 bake: {len(done)} texture(s) from {len(baked)} material(s)"
-             + (f", saved to {out_dir}" if out_dir else "") + ": " + ", ".join(done))
+             + (f", saved to {out_dir}" if out_dir else "") + ": "
+             + ", ".join(img.name for img in done.values()))
         for f in failed:
             _log(f"RB3 bake: {f}")
         self.report({'INFO'}, f"Baked {len(done)} texture(s) for {len(baked)} material(s)"

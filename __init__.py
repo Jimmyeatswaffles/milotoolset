@@ -1400,6 +1400,58 @@ class DATA_PT_gltfmilo_hair(bpy.types.Panel):
         box.label(text="Wind: world.wind (fixed)", icon='FORCE_WIND')
 
 
+# Export Type items. Each type keeps a fixed enum number in every game's list, so a saved
+# value means the same type whichever game is picked. Only the types a game can actually
+# export are offered (users were picking Venue / Other and getting errors or files that
+# didn't load); Character is first, so it's the default for every game.
+_MILO_TYPE_DEFS = {
+    'character': ("Character", "A character / outfit milo"),
+    'venue': ("Venue", "Not yet implemented (needs RndGroup support)"),
+    'instrument': ("Instrument", "For guitars/basses/etc. Uses the colorpalettes.milo "
+                   "shared subdir (not the character skeleton). The engine also expects the "
+                   "instrument's animation bone rig (bone_target_*, bone_pos_string*, "
+                   "spot_neck_fret*, etc.) to be present - export those from your guitar "
+                   "armature. Selecting this auto-enables armature + hair export"),
+    'custom_song_asset': ("Custom Song Asset",
+                          "Export each mesh/material/texture as a LOOSE standalone .mesh, "
+                          ".mat and .tex file into the chosen folder. TBRB custom songs can "
+                          "load these from an 'extras' folder and wire them into the world "
+                          "at runtime via song.dta scripting (set_trans_parent, add_object, "
+                          "set diffuse_tex...). Use the per-object 'Milo Object > Trans "
+                          "Parent' setting to bake a bone parent into the .mesh. No "
+                          "container, no LOD groups, no subdirectory references"),
+    'other': ("Other", "Plain RndDir"),
+}
+_MILO_TYPE_NUM = {'character': 0, 'venue': 1, 'instrument': 2, 'custom_song_asset': 3,
+                  'other': 4}
+# What each game's export path supports today.
+MILO_TYPES_BY_GAME = {
+    'rb3': ('character', 'instrument'),
+    'dc1': ('character',),
+    'dc3': ('character',),
+    'rb2': ('character',),
+    'tbrb': ('character', 'custom_song_asset'),
+    'gh2': ('character', 'instrument'),
+}
+# Built once: Blender's dynamic enums need the item strings to stay referenced.
+_MILO_TYPE_ITEMS = {
+    game: tuple((t, _MILO_TYPE_DEFS[t][0], _MILO_TYPE_DEFS[t][1], _MILO_TYPE_NUM[t])
+                for t in types)
+    for game, types in MILO_TYPES_BY_GAME.items()
+}
+
+
+def _milo_type_items(self, context):
+    return _MILO_TYPE_ITEMS.get(getattr(self, 'game', 'rb3'), _MILO_TYPE_ITEMS['rb3'])
+
+
+def _on_milo_game_update(self, context):
+    """Switching Game drops a Type the new game can't export back to Character."""
+    allowed = MILO_TYPES_BY_GAME.get(self.game, ('character',))
+    if self.milo_type not in allowed:
+        self.milo_type = 'character'      # offered by every game
+
+
 def _on_milo_type_update(self, context):
     """When the user switches export Type, set sensible per-type defaults for the
     armature/hair toggles so they don't have to remember to tick them. Instruments
@@ -1520,6 +1572,7 @@ class EXPORT_OT_milo_scene(bpy.types.Operator, ExportHelper):
         description="Target game / revision set",
         items=_milo_game_items,
         default=0,
+        update=_on_milo_game_update,
     )
 
     donor_mode: EnumProperty(
@@ -1588,28 +1641,10 @@ class EXPORT_OT_milo_scene(bpy.types.Operator, ExportHelper):
 
     milo_type: EnumProperty(
         name="Type",
-        description="Intended use of the exported Milo directory",
-        items=(
-            ('character', "Character", "Implemented, but not yet verified against a real "
-             "reference file the way the static mesh path was - test carefully"),
-            ('venue', "Venue", "Not yet implemented (needs RndGroup support)"),
-            ('instrument', "Instrument", "For guitars/basses/etc. Uses the "
-             "colorpalettes.milo shared subdir (not the character skeleton). The engine "
-             "also expects the instrument's animation bone rig (bone_target_*, "
-             "bone_pos_string*, spot_neck_fret*, etc.) to be present - export those from "
-             "your guitar armature. Selecting this auto-enables armature + hair export"),
-            ('custom_song_asset', "Custom Song Asset",
-             "The Beatles: Rock Band ONLY. Instead of building a milo, export each mesh/"
-             "material/texture as a LOOSE standalone .mesh, .mat and .tex file into the "
-             "chosen folder. TBRB custom songs can load these from an 'extras' folder and "
-             "wire them into the world at runtime via song.dta scripting (set_trans_parent, "
-             "add_object, set diffuse_tex...). Use the per-object 'Milo Object > Trans "
-             "Parent' setting to bake a bone parent into the .mesh so it rides an existing "
-             "in-game object without a set_trans_parent call. No container, no LOD groups, "
-             "no subdirectory references - just the raw assets"),
-            ('other', "Other", "Plain RndDir - the most thoroughly validated path"),
-        ),
-        default='other',
+        description="Intended use of the exported Milo directory. Only the types the "
+                    "selected Game can export are listed",
+        items=_milo_type_items,
+        default=0,
         update=_on_milo_type_update,
     )
 
@@ -5260,6 +5295,29 @@ class IMPORT_OT_gh2_meshes(bpy.types.Operator, ImportHelper):
         return {'FINISHED'}
 
 
+def _draw_milo_menu_sections(layout, sections):
+    """Draw an import submenu as titled franchise sections ("Rock Band", "Dance Central",
+    "Guitar Hero"), with a divider between every game inside a section so a game's
+    entries (e.g. its mesh and character importers) stay grouped together.
+
+    sections: list of (title, games); games: list of entry lists; entry: (idname, text,
+    icon_key). Empty games/sections are skipped, so a menu only lists what it has."""
+    first_section = True
+    for title, games in sections:
+        games = [g for g in games if g]
+        if not games:
+            continue
+        if not first_section:
+            layout.separator()
+        first_section = False
+        layout.label(text=title)
+        for gi, entries in enumerate(games):
+            if gi:
+                layout.separator()
+            for idname, text, icon_key in entries:
+                layout.operator(idname, text=text, icon_value=_milo_icon_id(icon_key))
+
+
 class TOPBAR_MT_milo_skeleton_import(bpy.types.Menu):
     """File > Import > Milo Skeleton Importer submenu grouping every game's skeleton
     importer in one place instead of scattering four entries across the Import menu."""
@@ -5267,25 +5325,20 @@ class TOPBAR_MT_milo_skeleton_import(bpy.types.Menu):
     bl_label = "Milo Skeleton Import"
 
     def draw(self, context):
-        layout = self.layout
-        layout.operator(IMPORT_OT_rb3_skeleton.bl_idname,
-                        text="Rock Band 3 (.milo_xbox)",
-                        icon_value=_milo_icon_id('RB3'))
-        layout.operator(IMPORT_OT_tbrb_skeleton.bl_idname,
-                        text="The Beatles: Rock Band (.milo_ps3)",
-                        icon_value=_milo_icon_id('TBRB'))
-        layout.operator(IMPORT_OT_gdrb_skeleton.bl_idname,
-                        text="Green Day: Rock Band (.milo_xbox)",
-                        icon_value=_milo_icon_id('GDRB'))
-        layout.operator(IMPORT_OT_dc1_skeleton.bl_idname,
-                        text="Dance Central 1 (.milo_xbox)",
-                        icon_value=_milo_icon_id('DC1'))
-        layout.operator(IMPORT_OT_dc3_skeleton.bl_idname,
-                        text="Dance Central 3 (.milo_xbox)",
-                        icon_value=_milo_icon_id('DC3'))
-        layout.operator(IMPORT_OT_gh2_skeleton.bl_idname,
-                        text="Guitar Hero 2 (.milo_xbox)",
-                        icon_value=_milo_icon_id('GH2'))
+        _draw_milo_menu_sections(self.layout, [
+            ("Rock Band", [
+                [(IMPORT_OT_rb3_skeleton.bl_idname, "Rock Band 3 (.milo_xbox)", 'RB3')],
+                [(IMPORT_OT_tbrb_skeleton.bl_idname, "The Beatles: Rock Band (.milo_ps3)", 'TBRB')],
+                [(IMPORT_OT_gdrb_skeleton.bl_idname, "Green Day: Rock Band (.milo_xbox)", 'GDRB')],
+            ]),
+            ("Dance Central", [
+                [(IMPORT_OT_dc1_skeleton.bl_idname, "Dance Central 1 (.milo_xbox)", 'DC1')],
+                [(IMPORT_OT_dc3_skeleton.bl_idname, "Dance Central 3 (.milo_xbox)", 'DC3')],
+            ]),
+            ("Guitar Hero", [
+                [(IMPORT_OT_gh2_skeleton.bl_idname, "Guitar Hero 2 (.milo_xbox)", 'GH2')],
+            ]),
+        ])
 
 
 class TOPBAR_MT_milo_mesh_import(bpy.types.Menu):
@@ -5294,110 +5347,66 @@ class TOPBAR_MT_milo_mesh_import(bpy.types.Menu):
     bl_label = "Milo Mesh Import"
 
     def draw(self, context):
-        layout = self.layout
-        # RndMesh 38, compressed or uncompressed vertices. Placeholder materials only -
-        # RB3's textures come from its character customisation system.
-        layout.operator(IMPORT_OT_rb3_meshes.bl_idname,
-                        text="Rock Band 3 (.milo_xbox)",
-                        icon_value=_milo_icon_id('RB3'))
-        layout.operator(rb3_character_importer.IMPORT_OT_rb3_character.bl_idname,
-                        text="Rock Band 3 Character (prefabs.milo) (Experimental)",
-                        icon_value=_milo_icon_id('RB3'))
-        layout.operator(IMPORT_OT_tbrb_meshes.bl_idname,
-                        text="The Beatles: Rock Band (.milo_xbox)",
-                        icon_value=_milo_icon_id('TBRB'))
-        layout.operator(IMPORT_OT_gdrb_meshes.bl_idname,
-                        text="Green Day: Rock Band (.milo_xbox)",
-                        icon_value=_milo_icon_id('GDRB'))
-        # Whole venue from its main milo: follows the venue's milo chain and the shared
-        # props it places (world/shared). Static meshes and textures only.
-        layout.operator(IMPORT_OT_gdrb_venue.bl_idname,
-                        text="Green Day: Rock Band Venue (.milo_xbox)",
-                        icon_value=_milo_icon_id('GDRB'))
-        # Dance Central: RB3's RndMesh 38, but its own operator - meshes stored turned 180
-        # degrees from the skeleton, face rig kept in the character milo, LODs declared by
-        # lod groups. See dc_mesh_importer.
-        layout.separator()
-        layout.label(text="Dance Central")
-        layout.operator(IMPORT_OT_dc_meshes.bl_idname,
-                        text="Dance Central 1 (.milo_xbox)",
-                        icon_value=_milo_icon_id('DC1'))
-        layout.operator(IMPORT_OT_dc3_meshes.bl_idname,
-                        text="Dance Central 3 (.milo_xbox)",
-                        icon_value=_milo_icon_id('DC3'))
-        layout.separator()
-        # RndMesh 34: plain-float vertices, read by content (see parse_rb2_meshes).
-        # Placeholder materials only - RB2's textures come from its character creator.
-        self.layout.operator(IMPORT_OT_rb2_meshes.bl_idname,
-                             text="Rock Band 2 (.milo_xbox)",
-                             icon_value=_milo_icon_id('RB2'))
-        layout.operator(rb2_character_importer.IMPORT_OT_rb2_character.bl_idname,
-                        text="Rock Band 2 Character (prefabs.dta) (Experimental)",
-                        icon_value=_milo_icon_id('RB2'))
-        layout.operator(IMPORT_OT_gh2_meshes.bl_idname,
-                        text="Guitar Hero 2 (.milo_xbox)",
-                        icon_value=_milo_icon_id('GH2'))
-        layout.separator()
-        # RB2's formats with the minifig rig, per-mesh spaces and blend shapes - see
-        # lrb_character_importer.
-        layout.operator(lrb_character_importer.IMPORT_OT_lrb_meshes.bl_idname,
-                        text="LEGO Rock Band (.milo_xbox)",
-                        icon_value=_milo_icon_id('LRB'))
-        layout.operator(lrb_character_importer.IMPORT_OT_lrb_character.bl_idname,
-                        text="LEGO Rock Band Character (prefabs.dta) (Experimental)",
-                        icon_value=_milo_icon_id('LRB'))
+        # RB3: RndMesh 38. RB2/LRB: RndMesh 34 (LRB adds the minifig rig and blend
+        # shapes, see lrb_character_importer). GDRB venue follows the venue's milo chain.
+        # Dance Central: RB3's RndMesh 38 but its own operator (see dc_mesh_importer).
+        _draw_milo_menu_sections(self.layout, [
+            ("Rock Band", [
+                [(IMPORT_OT_rb3_meshes.bl_idname, "Rock Band 3 (.milo_xbox)", 'RB3'),
+                 (rb3_character_importer.IMPORT_OT_rb3_character.bl_idname,
+                  "Rock Band 3 Character (prefabs.milo) (Experimental)", 'RB3')],
+                [(IMPORT_OT_tbrb_meshes.bl_idname, "The Beatles: Rock Band (.milo_xbox)", 'TBRB')],
+                [(IMPORT_OT_gdrb_meshes.bl_idname, "Green Day: Rock Band (.milo_xbox)", 'GDRB'),
+                 (IMPORT_OT_gdrb_venue.bl_idname, "Green Day: Rock Band Venue (.milo_xbox)", 'GDRB')],
+                [(IMPORT_OT_rb2_meshes.bl_idname, "Rock Band 2 (.milo_xbox)", 'RB2'),
+                 (rb2_character_importer.IMPORT_OT_rb2_character.bl_idname,
+                  "Rock Band 2 Character (prefabs.dta) (Experimental)", 'RB2')],
+                [(lrb_character_importer.IMPORT_OT_lrb_meshes.bl_idname,
+                  "LEGO Rock Band (.milo_xbox)", 'LRB'),
+                 (lrb_character_importer.IMPORT_OT_lrb_character.bl_idname,
+                  "LEGO Rock Band Character (prefabs.dta) (Experimental)", 'LRB')],
+            ]),
+            ("Dance Central", [
+                [(IMPORT_OT_dc_meshes.bl_idname, "Dance Central 1 (.milo_xbox)", 'DC1')],
+                [(IMPORT_OT_dc3_meshes.bl_idname, "Dance Central 3 (.milo_xbox)", 'DC3')],
+            ]),
+            ("Guitar Hero", [
+                [(IMPORT_OT_gh2_meshes.bl_idname, "Guitar Hero 2 (.milo_xbox)", 'GH2')],
+            ]),
+        ])
 
 
 class TOPBAR_MT_milo_charclip_import(bpy.types.Menu):
     """File > Import > Milo CharClip Import: character performance animation (CharClips),
     plus the song cameras. Cameras aren't CharClips - they're TransAnim/CamAnim objects -
-    but they're song animation keyed in real time alongside the performance, so they're
-    kept here below a divider rather than given a section of their own."""
+    but they're song animation keyed in real time alongside the performance, so they sit
+    with their game's entries."""
     bl_idname = "TOPBAR_MT_milo_charclip_import"
     bl_label = "Milo CharClip Import"
 
     def draw(self, context):
-        layout = self.layout
-        layout.operator(IMPORT_OT_gdrb_animation.bl_idname,
-                        text="Green Day: Rock Band Performance (.milo_xbox)",
-                        icon_value=_milo_icon_id('GDRB'))
-        # Short clips such as idles: every clip in the file becomes its own Action, keyed
-        # in real time, so there's no bake step - the viseme workflow rather than the
-        # performance one.
-        layout.operator(IMPORT_OT_gdrb_clip_set.bl_idname,
-                        text="Green Day: Rock Band Clip Set (.milo_xbox)",
-                        icon_value=_milo_icon_id('GDRB'))
-        layout.operator(IMPORT_OT_rb3_clip_set.bl_idname,
-                        text="Rock Band 3 (.milo_xbox)",
-                        icon_value=_milo_icon_id('RB3'))
-        layout.operator(IMPORT_OT_rb2_clip_set.bl_idname,
-                        text="Rock Band 2 (.milo_xbox/.milo_ps3)",
-                        icon_value=_milo_icon_id('RB2'))
-        # RB2's clip format, plus nested clip sets and the MeshBlendAnim face/hand
-        # shape-key clips (dc_clip_importer.IMPORT_OT_lrb_clip_set). RB2's entry is untouched.
-        layout.operator(IMPORT_OT_lrb_clip_set.bl_idname,
-                        text="LEGO Rock Band (.milo_xbox)",
-                        icon_value=_milo_icon_id('LRB'))
-        # RB3-era CharClips (version 19), read by dc_clip_importer. Every clip in the file
-        # becomes its own real-time Action, like the GDRB clip set.
-        layout.operator(IMPORT_OT_dc1_clip_set.bl_idname,
-                        text="Dance Central (.milo_xbox)",
-                        icon_value=_milo_icon_id('DC1'))
-        layout.operator(IMPORT_OT_dc2_clip_set.bl_idname,
-                        text="Dance Central 2 (.milo_xbox)",
-                        icon_value=_milo_icon_id('DC2'))
-        layout.operator(IMPORT_OT_dc3_clip_set.bl_idname,
-                        text="Dance Central 3 (.milo_xbox)",
-                        icon_value=_milo_icon_id('DC3'))
-        # Lays the clips imported above out on the NLA in song order (song.anim). DC2 and
-        # DC3 routines share a format, so one entry serves both.
-        layout.operator(IMPORT_OT_dc_routine.bl_idname,
-                        text="Dance Central 2/3 Routine To NLA (.milo_xbox)",
-                        icon_value=_milo_icon_id('DC3'))
-        layout.separator()
-        layout.operator(IMPORT_OT_gdrb_cameras.bl_idname,
-                        text="Green Day: Rock Band Cameras (.milo_xbox)",
-                        icon_value=_milo_icon_id('GDRB'))
+        _draw_milo_menu_sections(self.layout, [
+            ("Rock Band", [
+                [(IMPORT_OT_rb3_clip_set.bl_idname, "Rock Band 3 (.milo_xbox)", 'RB3')],
+                [(IMPORT_OT_gdrb_animation.bl_idname,
+                  "Green Day: Rock Band Performance (.milo_xbox)", 'GDRB'),
+                 (IMPORT_OT_gdrb_clip_set.bl_idname,
+                  "Green Day: Rock Band Clip Set (.milo_xbox)", 'GDRB'),
+                 (IMPORT_OT_gdrb_cameras.bl_idname,
+                  "Green Day: Rock Band Cameras (.milo_xbox)", 'GDRB')],
+                [(IMPORT_OT_rb2_clip_set.bl_idname, "Rock Band 2 (.milo_xbox/.milo_ps3)", 'RB2')],
+                [(IMPORT_OT_lrb_clip_set.bl_idname, "LEGO Rock Band (.milo_xbox)", 'LRB')],
+            ]),
+            ("Dance Central", [
+                [(IMPORT_OT_dc1_clip_set.bl_idname, "Dance Central (.milo_xbox)", 'DC1')],
+                [(IMPORT_OT_dc2_clip_set.bl_idname, "Dance Central 2 (.milo_xbox)", 'DC2')],
+                [(IMPORT_OT_dc3_clip_set.bl_idname, "Dance Central 3 (.milo_xbox)", 'DC3')],
+                # Lays imported clips out on the NLA in song order (song.anim); DC2 and DC3
+                # routines share a format.
+                [(IMPORT_OT_dc_routine.bl_idname,
+                  "Dance Central 2/3 Routine To NLA (.milo_xbox)", 'DC3')],
+            ]),
+        ])
 
 
 class TOPBAR_MT_milo_viseme_import(bpy.types.Menu):
@@ -5407,25 +5416,21 @@ class TOPBAR_MT_milo_viseme_import(bpy.types.Menu):
     bl_label = "Milo Viseme Import"
 
     def draw(self, context):
-        layout = self.layout
-        layout.operator(IMPORT_OT_rb3_viseme_set.bl_idname,
-                        text="Rock Band 3 (.milo_xbox)",
-                        icon_value=_milo_icon_id('RB3'))
-        layout.operator(IMPORT_OT_rb2_viseme_set.bl_idname,
-                        text="Rock Band 2 (.milo_xbox)",
-                        icon_value=_milo_icon_id('RB2'))
-        layout.operator(IMPORT_OT_tbrb_viseme_set.bl_idname,
-                        text="The Beatles: Rock Band (.milo_ps3/.milo_xbox)",
-                        icon_value=_milo_icon_id('TBRB'))
-        layout.operator(IMPORT_OT_gdrb_viseme_set.bl_idname,
-                        text="Green Day: Rock Band (.milo_xbox)",
-                        icon_value=_milo_icon_id('GDRB'))
-        layout.operator(IMPORT_OT_dc1_viseme_set.bl_idname,
-                        text="Dance Central 1 (.milo_xbox)",
-                        icon_value=_milo_icon_id('DC1'))
-        layout.operator(IMPORT_OT_gh2_viseme_set.bl_idname,
-                        text="Guitar Hero 2 (.milo_xbox)",
-                        icon_value=_milo_icon_id('GH2'))
+        _draw_milo_menu_sections(self.layout, [
+            ("Rock Band", [
+                [(IMPORT_OT_rb3_viseme_set.bl_idname, "Rock Band 3 (.milo_xbox)", 'RB3')],
+                [(IMPORT_OT_tbrb_viseme_set.bl_idname,
+                  "The Beatles: Rock Band (.milo_ps3/.milo_xbox)", 'TBRB')],
+                [(IMPORT_OT_gdrb_viseme_set.bl_idname, "Green Day: Rock Band (.milo_xbox)", 'GDRB')],
+                [(IMPORT_OT_rb2_viseme_set.bl_idname, "Rock Band 2 (.milo_xbox)", 'RB2')],
+            ]),
+            ("Dance Central", [
+                [(IMPORT_OT_dc1_viseme_set.bl_idname, "Dance Central 1 (.milo_xbox)", 'DC1')],
+            ]),
+            ("Guitar Hero", [
+                [(IMPORT_OT_gh2_viseme_set.bl_idname, "Guitar Hero 2 (.milo_xbox)", 'GH2')],
+            ]),
+        ])
 
 
 class TOPBAR_MT_milo_lipsync_import(bpy.types.Menu):
@@ -5435,19 +5440,20 @@ class TOPBAR_MT_milo_lipsync_import(bpy.types.Menu):
     bl_label = "Milo Lipsync Import"
 
     def draw(self, context):
-        self.layout.operator(IMPORT_OT_rb3_lipsync.bl_idname,
-                             text="Rock Band Lipsync (.lipsync)",
-                             icon_value=_milo_icon_id('RB3'))
-        # GH2's keyframed .voc format, read by gh2_lipsync. It produces the same weight
-        # channels as .lipsync, so the same Bake Lipsync Preview step plays it.
-        self.layout.operator(IMPORT_OT_gh2_voc.bl_idname,
-                             text="Guitar Hero 2 Lipsync (.voc)",
-                             icon_value=_milo_icon_id('GH2'))
-        # DC songs keep their facial animation inside the song milo (dancer_face.anim),
-        # keyed on the DC viseme names; read straight from the milo.
-        self.layout.operator(IMPORT_OT_dc_lipsync.bl_idname,
-                             text="Dance Central Face Animation (.milo_xbox)",
-                             icon_value=_milo_icon_id('DC3'))
+        # GH2's .voc produces the same weight channels as .lipsync; DC songs keep facial
+        # animation inside the song milo (dancer_face.anim).
+        _draw_milo_menu_sections(self.layout, [
+            ("Rock Band", [
+                [(IMPORT_OT_rb3_lipsync.bl_idname, "Rock Band Lipsync (.lipsync)", 'RB3')],
+            ]),
+            ("Dance Central", [
+                [(IMPORT_OT_dc_lipsync.bl_idname,
+                  "Dance Central Face Animation (.milo_xbox)", 'DC3')],
+            ]),
+            ("Guitar Hero", [
+                [(IMPORT_OT_gh2_voc.bl_idname, "Guitar Hero 2 Lipsync (.voc)", 'GH2')],
+            ]),
+        ])
 
 
 def _matrix_to_gh2_m12(mat):

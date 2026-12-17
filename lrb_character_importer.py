@@ -889,7 +889,8 @@ def build_character(op, context, root, key, pf, title):
         if w:
             warnings.append(w)
 
-    scope = f"lrb:{key}"
+    # per character, so two copies of one prefab don't share (and recolour) materials
+    scope = f"lrb:{key}" + (f":{armature.name}" if armature is not None else "")
     imported = {}            # mesh milo -> objects
     all_objs = []
     dressed = {}             # material -> category that dressed it
@@ -925,6 +926,16 @@ def build_character(op, context, root, key, pf, title):
                          colors=p['colors'], warnings=warnings)
             for t in done:
                 dressed.setdefault(t, category)
+
+    # Hair (.hair) and collision volumes from every part milo read above.
+    if armature is not None and getattr(op, 'import_hair', True):
+        from .char_physics_importer import apply_from_milo
+        seen = set()
+        for p in parts:
+            for m in (p['mesh_src'], p['milo'], *(p.get('chain') or ())):
+                if m and m not in seen:
+                    seen.add(m)
+                    apply_from_milo(armature, m)
 
     # Face prints (eyes / mouth / brow / beard): only onto face materials no head texture
     # has claimed - a character head prints its whole face itself.
@@ -1025,6 +1036,13 @@ class IMPORT_OT_lrb_character(bpy.types.Operator, ImportHelper):
         name="Load Textures and Colours",
         description="Dress every part with its textures and its (colors a b)",
         default=True)
+    import_hair: BoolProperty(
+        name="Import Hair & Collisions",
+        description="Set up the parts' CharHair (.hair) files in the armature's Rock Band "
+                    "Hair Setup (physics values, strands, hookup flags) and put their "
+                    "CharCollide volumes, with their collision flags, on the bones - how "
+                    "the official minifig was set up",
+        default=True)
     locale_file: StringProperty(
         name="Locale File", subtype='FILE_PATH',
         description="Optional locale file with the characters' names. The English locale "
@@ -1046,6 +1064,7 @@ class IMPORT_OT_lrb_character(bpy.types.Operator, ImportHelper):
         layout.prop(self, "instruments")
         layout.prop(self, "shape_keys")
         layout.prop(self, "load_textures")
+        layout.prop(self, "import_hair")
         layout.prop(self, "locale_file")
 
         path = self.filepath
@@ -1118,6 +1137,11 @@ class IMPORT_OT_lrb_meshes(bpy.types.Operator, ImportHelper):
     shape_keys: BoolProperty(name="Blend Shapes as Shape Keys", default=True)
     load_textures: BoolProperty(name="Load Textures", default=True)
     exclude_lod: BoolProperty(name="Skip LOD / Shadow Meshes", default=True)
+    import_hair: BoolProperty(
+        name="Import Hair & Collisions", default=True,
+        description="Set up the milo's CharHair (.hair) files in the armature's Rock Band "
+                    "Hair Setup and put its CharCollide volumes, with their flags, on the "
+                    "bones")
 
     def execute(self, context):
         path = self.filepath
@@ -1165,6 +1189,10 @@ class IMPORT_OT_lrb_meshes(bpy.types.Operator, ImportHelper):
                     warnings.append(w)
             dress(context, path, [path, mesh_src], mesh_src, _materials_of(objs),
                   warnings=warnings)
+        if armature is not None and self.import_hair:
+            from .char_physics_importer import apply_from_milo
+            for m in dict.fromkeys((mesh_src, path)):
+                apply_from_milo(armature, m)
         for w in warnings:
             _log(f"  WARNING: {w}")
         if armature is not None:
@@ -1175,9 +1203,364 @@ class IMPORT_OT_lrb_meshes(bpy.types.Operator, ImportHelper):
         return {'FINISHED'}
 
 
+# ---------------------------------------------------------------------------------------
+# Lipsync preview (BlendShapesDriver face.bdrv)
+# ---------------------------------------------------------------------------------------
+#
+# How LEGO Rock Band plays lipsync (default.xex, see the research doc section 4f):
+#
+#   * Only the vocalist sings. Its face.bdrv plays the song milo's 'song.lipsync'
+#     (CharLipSync, the usual Rock Band format: 30 fps, weights byte/255, each stored
+#     frame lists only the visemes that changed, held until the next change).
+#   * PlayBack::Set ramps a change stored at frame k LINEARLY from the old value at time
+#     k/30 to the new one at (k+1)/30. So the weights at Blender frame start+k are the
+#     state after stored frames 0..k-1, linear in between - not CONSTANT steps.
+#   * Each poll, per slot (mouth / eye / brow): zero the RndMeshBlend's weights, add every
+#     viseme's weight to weights[blendmap[i]] (i = the viseme's POSITION in the song's
+#     list; several visemes can add to one shape), then blend. Eye and brow come from the
+#     lipsync too, so mouth activity dilutes them.
+#   * RndMeshBlend: shapes whose weight is within +-0.01 are skipped, and the result is
+#     sum(w_s * shape_s) / sum(w_s). With nothing above the threshold no vertex is
+#     written, so the mesh keeps its last pose.
+#   * Shape keys are absolute shapes over a basis equal to one of them, so key value
+#     w_s / sum(w) reproduces the normalised blend exactly, mixes included.
+#   * A playing CharClip with <clip>_<Mouth|Eye|Brow>_Blend0.blendanim switches that slot
+#     off in the driver for its duration; its blendanim owns the weights.
+
+# The viseme order of a retail LEGO Rock Band song.lipsync (letsdance), which is the order
+# face.bdrv's 65-entry blendmaps are indexed by. Matching by name through it keeps songs
+# with another order or a shorter table (custom songs often have 36) on the right shapes.
+LRB_VISEMES = (
+    'Cage_hi', 'Oat_hi', 'Size_hi', 'Ox_hi', 'exp_spazz_tongueout_front_01', 'Fave_lo',
+    'exp_banger_roar_01', 'exp_dramatic_happy_eyesopen_01', 'Earth_hi', 'Told_lo',
+    'Bump_lo', 'Eat_lo', 'Neutral_hi', 'Roar_hi', 'exp_spazz_snear_intense_01',
+    'Brow_openmouthed', 'exp_rocker_slackjawed_01', 'exp_rocker_teethgrit_happy_01',
+    'exp_spazz_tongueout_side_01', 'exp_dramatic_pouty_01', 'exp_spazz_eyesclosed_01',
+    'exp_rocker_bassface_cool_01', 'exp_rocker_shout_eyesopen_01',
+    'exp_rocker_shout_eyesclosed_01', 'Church_lo', 'New_hi',
+    'exp_rocker_teethgrit_pained_01', 'Wet_hi', 'exp_rocker_smile_intense_01',
+    'exp_rocker_soloface_01', 'Cage_lo', 'Though_hi', 'Wide_eyed',
+    'exp_spazz_snear_mellow_01', 'Brow_up', 'Oat_lo', 'Size_lo', 'Ox_lo', 'Squint',
+    'exp_banger_slackjawed_01', 'If_hi', 'Earth_lo', 'exp_banger_oohface_01',
+    'Brow_dramatic', 'exp_rocker_bassface_aggressive_01', 'exp_dramatic_mouthopen_01',
+    'Neutral_lo', 'Roar_lo', 'exp_rocker_smile_mellow_01', 'Fave_hi', 'Told_hi',
+    'Brow_aggressive', 'New_lo', 'Blink', 'Bump_hi', 'Wet_lo', 'Brow_pouty', 'Brow_down',
+    'Eat_hi', 'Though_lo', 'exp_dramatic_happy_eyesclosed_01', 'exp_banger_teethgrit_01',
+    'Church_hi', 'If_lo', 'exp_rocker_shout_quick_01',
+)
+_LRB_VISEME_INDEX = {v.lower(): i for i, v in enumerate(LRB_VISEMES)}
+LRB_LIPSYNC_FPS = 30.0
+_LRB_BLEND_EPS = 0.01          # RndMeshBlend skips |w| < 0.01
+
+
+class LRBLipsyncError(Exception):
+    pass
+
+
+def read_lrb_lipsync(path):
+    """(parsed lipsync, source name). Reads a bare .lipsync, or the CharLipSync in a song
+    milo (preferring 'song.lipsync')."""
+    from . import lipsync_importer as ls
+    if path.lower().endswith('.lipsync'):
+        return ls.parse_lipsync(path), os.path.basename(path)
+    with open(path, 'rb') as f:
+        body = read_milo_container_body(f.read())
+    try:
+        _rev, _dt, _dn, entries = mi._read_dir_entries(body)
+    except Exception as e:
+        raise LRBLipsyncError(f"not a readable milo ({e})")
+    chunks = _chunks(body)
+    named = [(i, n) for i, (t, n) in enumerate(entries) if t == 'CharLipSync']
+    if not named:
+        raise LRBLipsyncError("this milo has no CharLipSync (song.lipsync) in it")
+    named.sort(key=lambda x: x[1].lower() != 'song.lipsync')
+    errors = []
+    for i, n in named:
+        # Chunk 0 is the directory itself; object i follows as chunk i + 1.
+        if i + 1 >= len(chunks):
+            continue
+        try:
+            return ls._parse_lipsync_body(chunks[i + 1]), n
+        except Exception as e:
+            errors.append(f"{n}: {e}")
+    raise LRBLipsyncError("couldn't read the lipsync: " + "; ".join(errors or ["no data"]))
+
+
+def _rigged_to(obj, arm):
+    return obj.parent is arm or any(m.type == 'ARMATURE' and m.object is arm
+                                    for m in obj.modifiers)
+
+
+def lrb_face_targets(arm):
+    """[(blend target, blendmap, mesh object or None)] from the armature's face.bdrv
+    tables, in the driver's slot order."""
+    try:
+        maps = json.loads(arm.get("lrb_face_blendmaps", "") or "{}")
+    except (TypeError, ValueError):
+        maps = {}
+    out = []
+    for target, bm in maps.items():
+        obj = next((o for o in bpy.data.objects
+                    if o.type == 'MESH' and o.get("lrb_meshblend") == target
+                    and o.data.shape_keys is not None and _rigged_to(o, arm)), None)
+        out.append((target, [int(x) for x in bm], obj))
+    return out
+
+
+def _slot_stem(target):
+    stem = target.rsplit('.', 1)[0]
+    return re.sub(r'_?Blend\d*$', '', stem) or stem
+
+
+def lrb_lipsync_fractions(parsed, blendmap, mapping='NAME', default_shape=-1):
+    """Per-shape key values for one face slot: ({shape: [value at k]}, k = 0..frames),
+    with value at k = the game's blend share after stored frames 0..k-1. Also returns the
+    song visemes the slot couldn't place."""
+    visemes = parsed['visemes']
+    frames = parsed['frames']
+    if mapping == 'NAME':
+        src = [_LRB_VISEME_INDEX.get(v.lower()) for v in visemes]
+    else:
+        src = list(range(len(visemes)))
+    shape_of = [blendmap[j] if j is not None and 0 <= j < len(blendmap) else None
+                for j in src]
+    unplaced = [v for v, s in zip(visemes, shape_of) if s is None]
+    n = len(frames)
+    vals = {}
+
+    def col(s):
+        c = vals.get(s)
+        if c is None:
+            c = vals[s] = [0.0] * (n + 1)
+        return c
+
+    cur = [0.0] * len(visemes)
+    live = set()
+    prev = {default_shape: 1.0} if default_shape >= 0 else {}
+    for k in range(n + 1):
+        if k:
+            for idx, wb in frames[k - 1]:
+                if 0 <= idx < len(cur):
+                    cur[idx] = wb / 255.0
+                    if cur[idx]:
+                        live.add(idx)
+                    else:
+                        live.discard(idx)
+            weights = {}
+            for i in live:
+                s = shape_of[i]
+                if s is not None:
+                    weights[s] = weights.get(s, 0.0) + cur[i]
+            active = {s: w for s, w in weights.items() if abs(w) >= _LRB_BLEND_EPS}
+            total = sum(active.values())
+            if abs(total) > 1e-9:
+                prev = {s: w / total for s, w in active.items()}
+            # else: nothing written - the mesh keeps its last pose
+        for s, v in prev.items():
+            col(s)[k] = v
+    return vals, unplaced
+
+
+def _linear_points(values):
+    """Indices where a piecewise-linear curve through `values` changes slope."""
+    n = len(values)
+    if n <= 2:
+        return list(range(n))
+    keep = [0]
+    for k in range(1, n - 1):
+        if abs((values[k] - values[k - 1]) - (values[k + 1] - values[k])) > 1e-6:
+            keep.append(k)
+    keep.append(n - 1)
+    return keep
+
+
+def bake_lrb_lipsync(context, arm, parsed, song, mapping='NAME', frame_start=1,
+                     keep_clip_faces=True):
+    """Bakes the lipsync into one shape-key Action per face mesh:
+    'LRB_LIPSYNC_<song>_<mesh>'. Returns (actions made, notes)."""
+    from .viseme_importer import _get_or_create_channelbag
+    notes = []
+    targets = lrb_face_targets(arm)
+    if not targets:
+        raise LRBLipsyncError(
+            f"'{arm.name}' has no face blend tables - import the minifig with the LEGO "
+            f"Rock Band character importer (Face Shape Keys on) first")
+    scene = context.scene
+    fps = scene.render.fps / max(scene.render.fps_base, 1e-6)
+    step = fps / LRB_LIPSYNC_FPS
+    made = 0
+    reported_unplaced = False
+    for target, bm, obj in targets:
+        stem = _slot_stem(target)
+        if obj is None:
+            notes.append(f"{target}: no mesh with its shape keys on '{arm.name}' - "
+                         f"skipped")
+            continue
+        key = obj.data.shape_keys
+        ad = key.animation_data
+        cur_act = ad.action if ad is not None else None
+        if keep_clip_faces and cur_act is not None and cur_act.name.startswith("CLIP_"):
+            notes.append(f"{stem}: '{obj.name}' plays clip face animation "
+                         f"'{cur_act.name}' - left as is (the game hands this part of "
+                         f"the face to the clip)")
+            continue
+        default = int(obj.get("lrb_blend_default", -1))
+        vals, unplaced = lrb_lipsync_fractions(parsed, bm, mapping, default)
+        if unplaced and not reported_unplaced:
+            reported_unplaced = True
+            notes.append(f"{len(unplaced)} song viseme(s) have no LEGO face entry and "
+                         f"add nothing: {', '.join(unplaced[:8])}"
+                         + (" ..." if len(unplaced) > 8 else ""))
+        kbs = key.key_blocks
+        blocks = {}
+        missing = []
+        for s in sorted(vals):
+            kb = kbs.get(f"{stem} {s:02d}")
+            if kb is None:
+                missing.append(s)
+            else:
+                blocks[s] = kb
+        if missing:
+            notes.append(f"{stem}: no shape key for shape(s) "
+                         f"{', '.join(map(str, missing))} - left out")
+        action_name = f"LRB_LIPSYNC_{song}_{stem}"
+        old = bpy.data.actions.get(action_name)
+        if old is not None:
+            bpy.data.actions.remove(old)
+        action = bpy.data.actions.new(action_name)
+        action["lrb_lipsync_song"] = song
+        action["lrb_lipsync_mesh"] = obj.name
+        slot = action.slots.new(id_type='KEY', name=key.name)
+        bag = _get_or_create_channelbag(action, slot)
+        n_keys = 0
+        for s, kb in blocks.items():
+            values = vals[s]
+            idx = _linear_points(values)
+            fc = bag.fcurves.new(f'key_blocks["{kb.name}"].value', index=0)
+            fc.group = bag.groups.get(stem) or bag.groups.new(stem)
+            fc.keyframe_points.add(len(idx))
+            co = []
+            for k in idx:
+                co += (frame_start + k * step, values[k])
+            fc.keyframe_points.foreach_set("co", co)
+            for kp in fc.keyframe_points:
+                kp.interpolation = 'LINEAR'
+            fc.update()
+            n_keys += len(idx)
+        # Every other shape weighs 0 for the whole song (the importer leaves the blend's
+        # default shape at 1.0).
+        for kb in kbs[1:]:
+            if kb.name not in {b.name for b in blocks.values()} and kb.value != 0.0:
+                fc = bag.fcurves.new(f'key_blocks["{kb.name}"].value', index=0)
+                fc.group = bag.groups.get(stem) or bag.groups.new(stem)
+                kp = fc.keyframe_points.insert(frame_start, 0.0, options={'FAST'})
+                kp.interpolation = 'CONSTANT'
+        if ad is None:
+            ad = key.animation_data_create()
+        ad.action = action
+        try:
+            ad.action_slot = slot
+        except (AttributeError, TypeError):
+            pass
+        made += 1
+        notes.append(f"{stem}: {len(blocks)} shape(s), {n_keys} key(s) -> {action_name}")
+    arm["lrb_lipsync_song"] = song
+    return made, notes
+
+
+class POSE_OT_bake_lrb_lipsync_preview(bpy.types.Operator, ImportHelper):
+    """Bake a LEGO Rock Band song's lipsync onto the selected minifig's face shape keys,
+    the way the game's face.bdrv plays it (vocalist only in game)"""
+    bl_idname = "pose.bake_lrb_lipsync_preview"
+    bl_label = "Bake Lego Lipsync Preview"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    filename_ext = ".milo_xbox"
+    filter_glob: StringProperty(
+        default="*.milo_xbox;*.milo_ps3;*.milo_wii;*.milo;*.lipsync", options={'HIDDEN'})
+
+    mapping: EnumProperty(
+        name="Viseme Mapping",
+        description="How the song's visemes find their face.bdrv entries",
+        items=[
+            ('NAME', "By Name",
+             "Match visemes by name through LEGO Rock Band's own viseme order. Songs "
+             "from other games or custom songs with another order still drive the right "
+             "shapes"),
+            ('POSITION', "By Position (exact game behaviour)",
+             "Use each viseme's position in the song, as the game does. A song whose "
+             "order differs from LEGO Rock Band's will pull the wrong faces, as in game"),
+        ],
+        default='NAME',
+    )
+    frame_start: bpy.props.IntProperty(
+        name="Start Frame", default=1, description="Frame the song's first frame lands on")
+    keep_clip_faces: BoolProperty(
+        name="Keep Clip Face Animation", default=True,
+        description="Leave a face mesh alone while its shape keys play a CharClip's "
+                    "blendanim Action (CLIP_*), as the game hands that part of the face "
+                    "to the clip")
+    set_scene_range: BoolProperty(
+        name="Set Scene Frame Range", default=True,
+        description="Set the scene's frame range to cover the song")
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return obj is not None and obj.type == 'ARMATURE'
+
+    def execute(self, context):
+        arm = context.active_object
+        if not arm.get("lrb_face_blendmaps"):
+            self.report({'ERROR'},
+                        "The active armature has no LEGO face tables. Import the minifig "
+                        "with the LEGO Rock Band character importer (Face Shape Keys on) "
+                        "first")
+            return {'CANCELLED'}
+        try:
+            parsed, src = read_lrb_lipsync(self.filepath)
+        except Exception as e:
+            self.report({'ERROR'}, f"Couldn't read lipsync: {e}")
+            return {'CANCELLED'}
+        base = os.path.basename(self.filepath)
+        song = base.split('.', 1)[0]
+        n = len(parsed['frames'])
+        _log(f"===== LEGO lipsync bake: '{song}' ({src}) onto '{arm.name}' =====")
+        _log(f"  {len(parsed['visemes'])} viseme(s), {n} frame(s) "
+             f"({n / LRB_LIPSYNC_FPS:.1f}s at 30 fps), mapping {self.mapping}")
+        if self.mapping == 'POSITION' and [v.lower() for v in parsed['visemes']] != \
+                [v.lower() for v in LRB_VISEMES]:
+            _log("  NOTE: this song's viseme order differs from LEGO Rock Band's, so "
+                 "positional mapping pulls other faces - as the game would")
+        t0 = time.time()
+        try:
+            made, notes = bake_lrb_lipsync(context, arm, parsed, song, self.mapping,
+                                           self.frame_start, self.keep_clip_faces)
+        except LRBLipsyncError as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        for note in notes:
+            _log(f"  {note}")
+        scene = context.scene
+        fps = scene.render.fps / max(scene.render.fps_base, 1e-6)
+        if self.set_scene_range and made:
+            scene.frame_start = self.frame_start
+            scene.frame_end = self.frame_start + int(round(n * fps / LRB_LIPSYNC_FPS))
+        if abs(fps - LRB_LIPSYNC_FPS) > 0.01:
+            _log(f"  NOTE: the scene runs at {fps:g} fps; keys were spaced to match, but "
+                 f"30 fps lines up exactly with the game")
+        _log(f"===== {made} face mesh(es) baked in {time.time() - t0:.1f}s =====")
+        if not made:
+            self.report({'WARNING'}, "Nothing baked - see the log")
+            return {'CANCELLED'}
+        self.report({'INFO'}, f"Baked '{song}' lipsync onto {made} face mesh(es)")
+        return {'FINISHED'}
+
+
 _classes = (
     IMPORT_OT_lrb_character,
     IMPORT_OT_lrb_meshes,
+    POSE_OT_bake_lrb_lipsync_preview,
 )
 
 

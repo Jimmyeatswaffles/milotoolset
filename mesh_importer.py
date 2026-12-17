@@ -1570,6 +1570,20 @@ class _IMPORT_OT_milo_meshes_base(bpy.types.Operator, ImportHelper):
                      "hooks them up to a rig",
         default=True,
     )
+    # Set by the character importers: keeps each character's materials its own. Without it
+    # two characters importing the same milo (RB3's shared head.milo_xbox) got the SAME
+    # materials (milo_material reuses by file name), so dressing the second one redrew the
+    # first one's face with its skin, makeup and face texture.
+    material_scope: StringProperty(default="", options={'HIDDEN'})
+    import_hair_collisions: BoolProperty(
+        name="Import Hair & Collisions",
+        description="Set up the file's CharHair (.hair) files in the armature's Rock Band "
+                     "Hair Setup (physics values, strands, hookup flags) and put its "
+                     "CharCollide volumes, with their collision flags, on the bones' "
+                     "Collision Setup - an example of how the official model was set up. "
+                     "Needs an armature selected",
+        default=True,
+    )
 
     def execute(self, context):
         armature_obj = None
@@ -1671,7 +1685,9 @@ class _IMPORT_OT_milo_meshes_base(bpy.types.Operator, ImportHelper):
 
         source = os.path.basename(self.filepath)
         for m in wanted:
-            build_mesh_object(context, m, armature_obj, source)
+            build_mesh_object(context, m, armature_obj,
+                              f"{source} [{self.material_scope}]" if self.material_scope
+                              else source)
             created += 1
             total_v += len(m['verts'])
             total_f += len(m['faces'])
@@ -1719,6 +1735,13 @@ class _IMPORT_OT_milo_meshes_base(bpy.types.Operator, ImportHelper):
                       if self.exclude_shadow and shadows else "")
                    + (f"; {len(failed)} failed (see log)" if failed else "")
                    + tex_summary)
+        if armature_obj is not None and self.import_hair_collisions:
+            from .char_physics_importer import apply_from_milo
+            n_hair, n_coll = apply_from_milo(armature_obj, self.filepath)
+            if n_hair:
+                summary += f"; {n_hair} .hair file(s) set up"
+            if n_coll:
+                summary += f"; {n_coll} collision volume(s)"
         if armature_obj is not None:
             summary += f"; parented to '{armature_obj.name}'"
         _log(f"===== {summary} =====")

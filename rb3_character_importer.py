@@ -834,6 +834,15 @@ def _prefab_items(self, context):
     return items
 
 
+def _image_tag(name):
+    """A short, per-character prefix for generated image names (Blender caps names at 63
+    characters, so the full character name can't simply be prepended)."""
+    import hashlib
+    import re as _re
+    short = _re.sub(r'[^A-Za-z0-9]', '', name)[:10] or "char"
+    return f"{short}{hashlib.md5(name.encode('utf-8')).hexdigest()[:4]}_"
+
+
 class IMPORT_OT_rb3_character(bpy.types.Operator, ImportHelper):
     """(Experimental) Import a Rock Band 3 character from prefabs.milo or a save (Xbox 360
     package / save.dat, decrypted PS3 SAVE.DAT) and the Xbox 360 dump set in the add-on's
@@ -886,6 +895,12 @@ class IMPORT_OT_rb3_character(bpy.types.Operator, ImportHelper):
         description="Dress every part with its textures, tinted with the character's colours "
                     "(the creator's palettes), the skin tone and eye colour, the body-type "
                     "skin normal maps and the face-type head normal map")
+    import_hair: BoolProperty(
+        name="Import Hair & Collisions", default=True,
+        description="Set up the items' CharHair (.hair) files in the armature's Rock Band "
+                    "Hair Setup (physics values, strands, hookup flags) and put their "
+                    "CharCollide volumes, with their collision flags, on the bones - how "
+                    "the official character was set up")
     use_rb3_shader: BoolProperty(
         name="Use RB3 Shader", default=True,
         description="Turn the Rock Band 3 shader on for the imported materials (they're "
@@ -921,6 +936,7 @@ class IMPORT_OT_rb3_character(bpy.types.Operator, ImportHelper):
         sub.prop(self, "load_makeup")
         sub.prop(self, "load_patches")
         layout.prop(self, "apply_fit")
+        layout.prop(self, "import_hair")
         layout.prop(self, "use_rb3_shader")
         layout.prop(self, "locale_file")
         if self.prefab and self.prefab != 'NONE':
@@ -976,7 +992,9 @@ class IMPORT_OT_rb3_character(bpy.types.Operator, ImportHelper):
             result = bpy.ops.import_scene.rb3_meshes(
                 filepath=milo, exclude_lod=True, exclude_shadow=True, exclude_helpers=True,
                 import_file_bones=False, parent_to_armature=armature is not None,
-                rest_from_armature=game_rest and armature is not None)
+                rest_from_armature=game_rest and armature is not None,
+                import_hair_collisions=self.import_hair,
+                material_scope=armature.name if armature is not None else "")
         except Exception as e:
             _log(f"    mesh import failed: {e}")
             result = {'CANCELLED'}
@@ -1122,7 +1140,10 @@ class IMPORT_OT_rb3_character(bpy.types.Operator, ImportHelper):
                 patches=c.get('patches') if self.load_patches else [], art=art,
                 makeup=rb3_textures.makeup_meshes(c.get('patches'))
                 if self.load_makeup else [],
-                head_controllers=rb3_textures.head_controllers(head_path, gender)))
+                head_controllers=rb3_textures.head_controllers(head_path, gender),
+                # per-character image names: several characters in one scene mustn't
+                # share (and overwrite) each other's face / skin composites
+                tag=_image_tag(armature.name)))
             armature["rb3_norm_suffix"] = suffix
             import json as _json
             armature["rb3_head_norm_types"] = _json.dumps(head_types, sort_keys=True)

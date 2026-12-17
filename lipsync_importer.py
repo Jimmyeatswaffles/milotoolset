@@ -535,8 +535,15 @@ class IMPORT_OT_rb3_lipsync(bpy.types.Operator, ImportHelper):
         # Which of these visemes actually have poses imported?
         available = {a.get(_MILO_VISEME_NAME) for a in bpy.data.actions
                      if a.get(_MILO_VISEME_TAG)}
-        missing = [v for v in visemes if v not in available]
-        if not available:
+        # A LEGO Rock Band minifig has no viseme poses at all: its face is shape keys,
+        # driven by the face.bdrv tables the LRB character importer stores on the
+        # armature, and previewed with Bake Lego Lipsync Preview instead.
+        is_lego = bool(arm_obj.get("lrb_face_blendmaps"))
+        missing = [] if is_lego else [v for v in visemes if v not in available]
+        if is_lego:
+            _log("  LEGO Rock Band minifig: no viseme Actions needed - its face uses "
+                 "shape keys (see Bake Lego Lipsync Preview)")
+        elif not available:
             self.report({'ERROR'},
                         "No viseme Actions found. Import the character's viseme set "
                         "(File > Import > Rock Band 3 Viseme Set) before importing "
@@ -582,6 +589,13 @@ class IMPORT_OT_rb3_lipsync(bpy.types.Operator, ImportHelper):
         # visible, because nothing is driving bones off them yet. Say so explicitly:
         # otherwise the obvious next move is to press play, see a motionless face, and
         # reasonably conclude the import failed.
+        if is_lego:
+            _log("  NEXT STEP: run Object > Rock Band Lipsync > Bake Lego Lipsync Preview "
+                 "on this song's .lipsync or song milo to drive the minifig's face "
+                 "shape keys. The weight channels imported here are data only.")
+            self.report({'INFO'},
+                        summary + " - now run 'Bake Lego Lipsync Preview' to see it move")
+            return {'FINISHED'}
         _log("  NEXT STEP: run Object > Rock Band Lipsync > Bake Lipsync Preview to turn "
              "these weights into bone motion. Until then the face will not move on "
              "playback - the weight channels are data, not deformation.")
@@ -831,6 +845,14 @@ class VIEW3D_MT_milo_lipsync(bpy.types.Menu):
     def draw(self, context):
         self.layout.operator(POSE_OT_bake_lipsync_preview.bl_idname,
                              text="Bake Lipsync Preview", icon='ACTION')
+        # LEGO Rock Band drives face shape keys, not bones: lrb_character_importer.
+        try:
+            from . import _milo_icon_id
+            icon = dict(icon_value=_milo_icon_id('LRB'))
+        except Exception:
+            icon = dict(icon='SHAPEKEY_DATA')
+        self.layout.operator("pose.bake_lrb_lipsync_preview",
+                             text="Bake Lego Lipsync Preview", **icon)
 
 
 def menu_func_lipsync(self, context):

@@ -463,6 +463,8 @@ def dress_jobs(context, info, jobs, milo_path, choice_indices=None):
                     warnings.append(f"'{m.name}': palette '{pal}' isn't loaded")
         m["milo_material"] = sl['target']
         apply_colors(m, context)
+        # the Rock Band Material Export Settings panel, as the other importers fill it
+        cc.fill_export_settings(m, sl, dict(diffuse=image(sl.get('diffuse_tex'))))
         done.append(m.name)
         _log(f"    '{m.name}' <- {sl['target']}: {sl.get('diffuse_tex') or 'no texture'}"
              + (f", {', '.join(desc)}" if desc else ", no colour options")

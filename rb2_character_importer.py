@@ -1351,6 +1351,13 @@ class IMPORT_OT_rb2_character(bpy.types.Operator, ImportHelper):
         description="Colour the eyebrows from the character's eyebrow_color_index instead "
                     "of the head's (colors a b). Which one the game uses isn't confirmed",
         default=True)
+    import_hair: BoolProperty(
+        name="Import Hair & Collisions",
+        description="Set up each part's CharHair (.hair) files in the armature's Rock Band "
+                    "Hair Setup (physics values, strands, hookup flags) and put the "
+                    "skeleton's and parts' CharCollide volumes, with their collision flags, "
+                    "on the bones - how the official character was set up",
+        default=True)
     locale_file: StringProperty(
         name="Locale File", subtype='FILE_PATH',
         description="Optional locale .dta with the characters' display names. Found "
@@ -1380,6 +1387,7 @@ class IMPORT_OT_rb2_character(bpy.types.Operator, ImportHelper):
         sub.prop(self, "snap_proportions")
         layout.prop(self, "import_fur")
         layout.prop(self, "fit_outfit")
+        layout.prop(self, "import_hair")
         layout.prop(self, "decal_lift")
         layout.prop(self, "load_textures")
         sub = layout.column()
@@ -1435,7 +1443,7 @@ class IMPORT_OT_rb2_character(bpy.types.Operator, ImportHelper):
                 return key
         return None
 
-    def _variant_fur_meshes(self, context, milo, armature):
+    def _variant_fur_meshes(self, context, milo, armature, scope=""):
         """A texture variant can bring meshes of its own that the resource milo doesn't
         have: a fur layer (furbikini_cheetah -> furbikini_fur.mesh) or a decal
         (thermalundertee_moped -> thermalundertee_patch.1.mesh, the moped logo on the chest,
@@ -1460,7 +1468,8 @@ class IMPORT_OT_rb2_character(bpy.types.Operator, ImportHelper):
             bpy.ops.import_scene.rb2_meshes(
                 filepath=milo, exclude_lod=True, exclude_shadow=True, exclude_helpers=True,
                 import_file_bones=self.import_file_bones,
-                parent_to_armature=armature is not None)
+                parent_to_armature=armature is not None,
+                import_hair_collisions=False, material_scope=scope)
         except Exception as e:
             _log(f"    fur mesh import failed: {e}")
             return []
@@ -1597,6 +1606,11 @@ class IMPORT_OT_rb2_character(bpy.types.Operator, ImportHelper):
                     bpy.ops.import_scene.tbrb_skeleton(filepath=skel)
                     a = context.view_layer.objects.active
                     armature = a if a is not None and a.type == 'ARMATURE' else None
+                    if armature is not None and self.import_hair:
+                        # the skeleton's CharCollide volumes (and flags) for revisions
+                        # the skeleton importer doesn't read itself
+                        from .char_physics_importer import apply_from_milo
+                        apply_from_milo(armature, skel, hair=False)
                 except Exception as e:
                     _log(f"  skeleton import failed ({e})")
                 _log(f"  armature: {'imported' if armature else 'could not import'} "
@@ -1651,6 +1665,11 @@ class IMPORT_OT_rb2_character(bpy.types.Operator, ImportHelper):
         fit_parts = []
         makeup = []
         head_skin = []
+        # This character's own skin / eye colour lives on its materials (rb2cc.character
+        # + char_*_index), so importing a second character doesn't recolour the first.
+        char_tag = armature.name if armature is not None \
+            else f"{title} ({int(time.time() * 1000) % 100000})"
+        char_mats = []
         for category, item, colors in pf['outfit']:
             if item.lower() == 'none':
                 continue
@@ -1702,7 +1721,9 @@ class IMPORT_OT_rb2_character(bpy.types.Operator, ImportHelper):
                 result = bpy.ops.import_scene.rb2_meshes(
                     filepath=mesh_src, exclude_lod=True, exclude_shadow=True,
                     exclude_helpers=True, import_file_bones=self.import_file_bones,
-                    parent_to_armature=armature is not None)
+                    parent_to_armature=armature is not None,
+                    import_hair_collisions=self.import_hair,
+                    material_scope=char_tag)
             except Exception as e:
                 result = {'CANCELLED'}
                 _log(f"    mesh import failed: {e}")
@@ -1729,7 +1750,13 @@ class IMPORT_OT_rb2_character(bpy.types.Operator, ImportHelper):
                 except Exception as e:
                     _log(f"    frame check failed: {e}")
             if mesh_src != milo:
-                new_objs += self._variant_fur_meshes(context, milo, armature)
+                new_objs += self._variant_fur_meshes(context, milo, armature, char_tag)
+            if armature is not None and self.import_hair:
+                # the milos behind the mesh milo (texture variant, intermediates) can carry
+                # the part's .hair / collisions too; the mesh milo's were read on import
+                from .char_physics_importer import apply_from_milo
+                for src in [c for c in chain if c != mesh_src]:
+                    apply_from_milo(armature, src, log_prefix="    ")
             for o in new_objs:
                 o["rb2_part"] = category
                 o["rb2_item"] = item
@@ -1817,6 +1844,13 @@ class IMPORT_OT_rb2_character(bpy.types.Operator, ImportHelper):
                                        fur_shells=self.import_fur,
                                        milo_shader=self.use_milo_shader)
             warnings.extend(f"{category}: {w}" for w in warn)
+            for m, _sl in jobs:
+                pg = m.rb2cc
+                pg.character = char_tag
+                pg["char_skin_index"] = int(pf['skin_color_index'])
+                pg["char_eye_index"] = int(pf['eye_color_index'])
+                if m not in char_mats:
+                    char_mats.append(m)
             head_skin.extend(m for m, _sl in jobs if m.get("rb2_makeup_rects"))
 
             if category == 'heads' and self.eyebrow_override \
@@ -1849,8 +1883,9 @@ class IMPORT_OT_rb2_character(bpy.types.Operator, ImportHelper):
                 except Exception as e:
                     warnings.append(f"{category}: makeup '{item}' ({e})")
 
-        # Any skin/eye material dressed above follows the character's indices.
-        for m in bpy.data.materials:
+        # Any skin/eye material dressed above follows the character's indices - only this
+        # character's: other characters already in the scene keep their own colours.
+        for m in char_mats:
             pg = getattr(m, 'rb2cc', None)
             if pg is not None and pg.loaded and pg.kind in cc.CHARACTER_PALETTES:
                 cc.apply_material_colors(m, context)
